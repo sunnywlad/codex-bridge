@@ -824,7 +824,26 @@ switch (cmd) {
     }
     break
   }
+  case 'wake': {
+    if (rest[0] !== '--thread' || !rest[1] || !rest.slice(2).join(' ').trim()) {
+      console.error('usage: bridge.mjs wake --thread <UUID> <message>')
+      process.exit(1)
+    }
+    const { wakeThread } = await import('./codex-rpc.mjs')
+    try {
+      const result = await wakeThread(rest[1], rest.slice(2).join(' '), process.env.CODEX_BRIDGE_DAEMON_SOCK || undefined)
+      if (result.status === 'started') console.log(`turn ${result.turnId} started on thread ${rest[1]}`)
+      else {
+        const hint = result.status === 'active' ? 'a turn is running; use codex queue, delivered when it ends'
+          : result.status === 'notLoaded' ? 'no client holds the thread; use codex queue --resume'
+          : 'nothing started'
+        console.error(`thread ${rest[1]} is ${result.status}: ${hint}`)
+        process.exit(2)
+      }
+    } catch (err) { console.error(err.message); process.exit(1) }
+    break
+  }
   default:
-    console.error('usage: bridge.mjs hook [claude|codex]  |  bridge.mjs channel  |  bridge.mjs say [--bridge <name>] <text>  |  bridge.mjs send --bridge <name> <message>  |  bridge.mjs relay [--once] [--project <path>]  |  bridge.mjs clear --bridge <name>')
+    console.error('usage: bridge.mjs hook [claude|codex]  |  bridge.mjs channel  |  bridge.mjs say [--bridge <name>] <text>  |  bridge.mjs send --bridge <name> <message>  |  bridge.mjs relay [--once] [--project <path>]  |  bridge.mjs clear --bridge <name>  |  bridge.mjs wake --thread <UUID> <message>')
     process.exit(1)
 }

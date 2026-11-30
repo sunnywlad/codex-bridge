@@ -112,6 +112,14 @@ node bridge.mjs send --bridge a "Audit the report and reply briefly"
 
 The relay passes the request to `codex queue` using the saved Codex session ID. A project-wide `flock` allows only one relay at a time; it atomically renames each request to `inflight-*.json` before sending. A failed send gets three attempts with 1 s and 3 s waits between them. Requests that still fail, or target a replaced Codex thread, move to that bridge's `failed/` folder with a reason, and the chat receives a warning. Claude Code does not need to be open for this path. For a one-time attempt, use `node bridge.mjs relay --once --project ~` from a normal terminal.
 
+A message left by `codex queue` can stay undelivered even with `--resume`: observed on Codex 0.171 for a thread held by a TUI whose last turn was interrupted, while the same command reached an idle thread whose last turn had completed. To start a turn at once on such a thread, from a normal terminal (or a `systemd-run` timer):
+
+```bash
+node ~/codex-bridge/bridge.mjs wake --thread <UUID> "Resume: ..."
+```
+
+`wake` talks JSON-RPC to the local app-server daemon (`~/.codex/app-server-control/app-server-control.sock`, override with `CODEX_BRIDGE_DAEMON_SOCK`): it reads the thread status and calls `turn/start` only when the thread is idle. The TUI holding the thread shows the turn. A busy thread (`active`) or one no client holds (`notLoaded`) exits with status 2 and starts nothing; use `codex queue` (with `--resume` for the latter). Messages already waiting in the queue are delivered after the turn ends.
+
 For automatic restart after a crash or terminal closure, install the included `codex-bridge-relay.service` as a user service. Check its `ExecStart` Node path before installing it. This is optional; it uses the same relay command and does not launch Claude Code.
 
 To clear one named chat and its read positions while keeping the paired session IDs and pending requests:
