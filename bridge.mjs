@@ -25,7 +25,7 @@
  */
 import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, copyFileSync,existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -135,6 +135,8 @@ function open() {
   let thread
   try { thread = JSON.parse(readFileSync(stateFile('codex'), 'utf8')).thread } catch {}
   mkdirSync(DIR, { recursive: true })
+  // Keep the previous conversation. Copy rather than rename, so chat.md never disappears under a watcher.
+  if (existsSync(CHAT) && statSync(CHAT).size) copyFileSync(CHAT, join(DIR, `chat-${new Date().toISOString().replaceAll(':', '-')}.md`))
   writeFileSync(CHAT, '')
   writeFileSync(join(DIR, '.gitignore'), '*\n') // keep the chat out of the repo
   writeFileSync(stateFile('claude'), JSON.stringify({ first: '', seen: 0 }))
@@ -408,6 +410,16 @@ function promptHook(me, other, input) {
         saveState(me, state)
         seenAfter = state.seen
         fresh = unreadFor(all, state.seen, me)
+      } else if (BRIDGE_NAME === 's26') { // trial scope, to be removed once proven on a live Codex
+        // Block only what the Stop hook really handed over: `seen` also advances on a re-attach, which shows nothing.
+        const duplicate = state.byStop?.find(head => all.some(block => block.head === head && fmt(block) === wake[2].trim()))
+        if (duplicate) {
+          state.byStop = state.byStop.filter(head => head !== duplicate)
+          saveState(me, state)
+          trace('wake_blocked', { side: me, wake_id: wake[1], block_head: duplicate })
+          reply({ decision: 'block', reason: 'codex-bridge: this message was already delivered at the end of your previous turn.' })
+          return
+        }
       }
     }
     if (fresh.length && !channelActive) { // the channel delivers for Claude; otherwise hand over what is waiting
@@ -463,6 +475,18 @@ function promptHook(me, other, input) {
   })
 }
 
+// A hook prints at most one JSON object: a pending warning travels with it.
+let warning
+function reply(output = {}) {
+  console.log(JSON.stringify({ ...(warning && { systemMessage: warning }), ...output }))
+  warning = undefined
+}
+function refuse(side, reason) {
+  warning = `codex-bridge: your reply was NOT sent to ${side === 'claude' ? 'Codex' : 'Claude'}: ${reason}.`
+  trace('forward_refused', { side, reason })
+}
+const namedAddress = (other, text) => new RegExp(`^@${other}\\s+([a-z][a-z0-9_-]{0,39}):\\s*`, 'im').exec(text)
+
 async function hook(arg) {
   const raw = readFileSync(0, 'utf8')
   const input = JSON.parse(raw || '{}')
@@ -486,6 +510,8 @@ async function hook(arg) {
   if (requested || (name !== 'default' && currentMember(me, id))) member(me, id, name)
   if (name !== 'default' && !currentMember(me, id)) {
     trace('hook_skipped', { side: me, hook: input.hook_event_name, reason: 'session_not_bridge_member', session_id: id })
+    if (input.hook_event_name === 'Stop' && namedAddress(other, input.last_assistant_message ?? ''))
+      refuse(me, `this session is no longer the member of bridge ${name}`)
     return
   }
   if (input.hook_event_name === 'SessionStart') {
@@ -540,7 +566,7 @@ async function hook(arg) {
 
   let mine = input.last_assistant_message?.trim() ?? ''
   // A named marker may open any line, so a preamble for the user before it is dropped; the plain marker stays anchored to the start.
-  const explicitAddress = new RegExp(`^@${other}\\s+([a-z][a-z0-9_-]{0,39}):\\s*`, 'im').exec(mine)
+  const explicitAddress = namedAddress(other, mine)
   const plainAddress = new RegExp(`^@${other}(?:(?:[:,]\\s*)|\\s+)`, 'i').exec(mine)
   const addressed = explicitAddress ? explicitAddress[1].toLowerCase() === name : name === 'default' && !!plainAddress
   if (addressed) {
@@ -548,6 +574,10 @@ async function hook(arg) {
     mine = mine.slice(match.index + match[0].length).trim()
   }
   const listening = tagged(mine, '[WAITING]')
+  if (explicitAddress && !addressed)
+    refuse(me, `it is addressed to bridge ${explicitAddress[1]}, this session is on ${name}. Join it with B-${explicitAddress[1]}:`)
+  else if (addressed && listening && mine.replaceAll('[WAITING]', '').trim())
+    refuse(me, '[WAITING] means listen only; remove it to send the text')
   let all = existsSync(CHAT) ? (parse() ?? []) : null
   if (all === null) { if (!addressed || listening) return; open(); all = [] }
   else if (addressed && done(all) && !listening) { open(); all = [] }
@@ -582,6 +612,8 @@ async function hook(arg) {
       if (fresh.length) {
         const seenBefore = state.seen
         state.seen = all.length
+        // Their queued wake is still on its way: remember them so the prompt hook can block it.
+        state.byStop = [...(state.byStop ?? []), ...fresh.filter(block => block.from === 'claude').map(block => block.head)]
         saveState(me, state)
         trace('stop_delivery', {
           side: me,
@@ -594,7 +626,7 @@ async function hook(arg) {
         const reason =
           `New message${fresh.length > 1 ? 's' : ''} via codex-bridge:\n\n${fresh.map(fmt).join('\n\n')}` +
           `\n\n(If you want to write to ${other}, start your reply with @${other}${name === 'default' ? ':' : ` ${name}:`}. Otherwise answer the user normally. End your message with [DONE] when the conversation should end.)`
-        console.log(JSON.stringify({ decision: 'block', reason }))
+        reply({ decision: 'block', reason })
         return
       }
       if (done(all)) return
@@ -709,6 +741,7 @@ const [cmd, ...rest] = process.argv.slice(2)
 switch (cmd) {
   case 'hook':
     await hook(rest[0])
+    if (warning) reply()
     break
   case 'channel':
     channel(rest[0])

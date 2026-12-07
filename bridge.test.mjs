@@ -669,7 +669,7 @@ test('a replaced named member cannot add messages to the old bridge', async () =
   reset()
   await prompt('codex', 'B-alpha: old', 'codex-old')
   await prompt('codex', 'B-alpha: new', 'codex-new')
-  assert.equal(await stop('codex', '@claude alpha: stale', 'codex-old'), null)
+  assert.match((await stop('codex', '@claude alpha: stale', 'codex-old')).systemMessage, /NOT sent.*no longer the member/)
   assert.doesNotMatch(readFileSync(join(BDIR, 'alpha', 'chat.md'), 'utf8'), /stale/)
 })
 
@@ -819,4 +819,48 @@ test('channel: stays silent when Claude Code was not started with the channel en
   assert.equal(out, '')
   assert.ok(!existsSync(join(BDIR, 'claude.channel')))
   reset()
+})
+
+const codexPrompt = text => run(['hook', 'codex'], JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: DIR, session_id: 'codex-s26', prompt: text }))
+async function pairS26() {
+  reset()
+  rmSync(WAKE_LOG, { force: true })
+  await prompt('codex', 'B-s26: join', 'codex-s26')
+  await prompt('claude', 'B-s26: join', 'claude-s26')
+}
+
+test('a wake already handed over by the Codex Stop hook is blocked once', async () => {
+  await pairS26()
+  await stop('claude', '@codex s26: task', 'claude-s26')
+  const queued = rawWakeCalls().at(-1)[4]
+  assert.match((await stop('codex', 'done', 'codex-s26')).reason, /\[claude\] task/)
+  assert.equal(JSON.parse(await codexPrompt(queued)).decision, 'block')
+  assert.equal(await codexPrompt(queued), '') // one delivery blocks one wake
+})
+
+test('a wake is not blocked when a re-attach only marked its message as read', async () => {
+  await pairS26()
+  await stop('claude', '@codex s26: task', 'claude-s26')
+  const queued = rawWakeCalls().at(-1)[4]
+  await prompt('codex', 'B-s26:', 'codex-s26')
+  assert.equal(await codexPrompt(queued), '')
+})
+
+test('reopening a closed chat keeps a copy of the previous conversation', async () => {
+  reset()
+  await openWith('codex', 'first [DONE]')
+  await openWith('codex', 'second')
+  const [archive] = readdirSync(BDIR).filter(name => /^chat-.*\.md$/.test(name))
+  assert.match(readFileSync(join(BDIR, archive), 'utf8'), /first/)
+  assert.doesNotMatch(chat(), /first/)
+})
+
+test('an addressed reply that is not sent says why', async () => {
+  await pairS26()
+  assert.match((await stop('claude', '@codex other: hi', 'claude-s26')).systemMessage, /NOT sent.*bridge other/)
+  assert.match((await stop('claude', '@codex s26: hi [WAITING]', 'claude-s26')).systemMessage, /NOT sent.*WAITING/)
+  assert.match((await stop('claude', '@codex s26: hi', 'claude-stranger')).systemMessage, /NOT sent/)
+  assert.equal(await stop('claude', '@codex s26: [WAITING]', 'claude-s26'), null)
+  await prompt('claude', 'B-s26:', 'claude-new')
+  assert.match((await stop('claude', '@codex s26: hi', 'claude-s26')).systemMessage, /no longer the member/)
 })

@@ -128,7 +128,7 @@ To clear one named chat and its read positions while keeping the paired session 
 node ~/codex-bridge/bridge.mjs clear --bridge a
 ```
 
-Run this from the project folder (`~` in the example). A new addressed conversation also clears that chat automatically. Individual conversations stop after 40 messages.
+Run this from the project folder (`~` in the example). A new addressed conversation also clears that chat automatically. Individual conversations stop after 40 messages. Before any clear, the previous transcript is copied to `chat-<date>.md` next to it. An addressed reply that is not forwarded shows a warning with the reason.
 
 Add `--queue` to also delete requests still waiting in `queue-*.json`. Requests already claimed as `inflight-*.json` and past failures in `failed/` are preserved.
 
