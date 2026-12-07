@@ -410,7 +410,7 @@ function promptHook(me, other, input) {
         saveState(me, state)
         seenAfter = state.seen
         fresh = unreadFor(all, state.seen, me)
-      } else if (BRIDGE_NAME === 's26') { // trial scope, to be removed once proven on a live Codex
+      } else {
         // Block only what the Stop hook really handed over: `seen` also advances on a re-attach, which shows nothing.
         const duplicate = state.byStop?.find(head => all.some(block => block.head === head && fmt(block) === wake[2].trim()))
         if (duplicate) {
