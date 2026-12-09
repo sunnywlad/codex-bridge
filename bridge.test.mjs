@@ -27,6 +27,7 @@ delete env.PLUGIN_DATA
 delete env.CODEX_BRIDGE_CHANNEL
 delete env.CODEX_BRIDGE_THREAD
 delete env.CODEX_BRIDGE_DEBUG
+delete env.CODEX_BRIDGE_AGY_CWD
 delete env.NODE_TEST_CONTEXT
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const chat = () => readFileSync(CHAT, 'utf8')
@@ -1174,4 +1175,139 @@ fs.appendFileSync(process.env.TEST_AGENTAPI_LOG, JSON.stringify({
   chmodSync(failingAgentApi, 0o755)
   await run(['agy-channel', '--conversation', 'agy-conv-5', '--once'], '', { CODEX_BRIDGE_AGENTAPI_BIN: failingAgentApi })
   assert.ok(!existsSync(join(BDIR, 'a', 'agy.channel')), 'marker should be cleaned up on connection refused exit')
+})
+
+test('agy multi-workspace: PreInvocation, Stop, and agy-channel --cwd resolve to the launched workspace over workspacePaths[0]', async () => {
+  reset()
+  rmSync(WAKE_LOG, { force: true })
+  const ws1 = join(DIR, 'ws-first')
+  const ws2 = join(DIR, 'ws-launched')
+  rmSync(ws1, { recursive: true, force: true })
+  rmSync(ws2, { recursive: true, force: true })
+  mkdirSync(ws1, { recursive: true })
+  mkdirSync(ws2, { recursive: true })
+
+  const transcript = join(DIR, 'agy-transcript-mw1.jsonl')
+  writeFileSync(transcript, JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: 'B-cmp:' }) + '\n')
+
+  // agy joins BEFORE Codex; input.cwd points to ws1 (first workspace), while agy was launched in ws2
+  const preOut = JSON.parse(await run(['hook'], JSON.stringify({
+    hookEventName: 'PreInvocation',
+    conversationId: 'agy-mw-1',
+    cwd: ws1,
+    workspacePaths: [ws1, ws2],
+    transcriptPath: transcript,
+    invocationNum: 0,
+    lastUserInput: 'B-cmp:',
+  }), { CODEX_BRIDGE_AGY_CWD: ws2 }))
+
+  const msg = preOut.injectSteps[0].systemMessage.systemMessage
+  assert.match(msg, new RegExp(`agy-channel --bridge cmp --cwd ${ws2.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+  assert.ok(!existsSync(join(ws1, '.codex-bridge')), 'first workspace must stay untouched')
+  assert.ok(existsSync(join(ws2, '.codex-bridge', 'cmp', 'chat.md')), 'launched workspace must own bridge cmp')
+
+  // Codex joins in ws2
+  await run(['hook', 'codex'], JSON.stringify({
+    hook_event_name: 'UserPromptSubmit',
+    cwd: ws2,
+    session_id: 'codex-mw-1',
+    prompt: 'B-cmp:',
+  }))
+
+  // agy Stop sends to ws2 and wakes Codex
+  appendFileSync(transcript, JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', content: '@codex cmp: Hello from ws2' }) + '\n')
+  const stopOut = JSON.parse(await run(['hook'], JSON.stringify({
+    hookEventName: 'Stop',
+    conversationId: 'agy-mw-1',
+    cwd: ws1,
+    workspacePaths: [ws1, ws2],
+    transcriptPath: transcript,
+    terminationReason: 'NO_TOOL_CALL',
+    continuationActive: false,
+  }), { ...wakeEnv, CODEX_BRIDGE_AGY_CWD: ws2 }))
+  assert.deepEqual(stopOut, {})
+  assert.ok(!existsSync(join(ws1, '.codex-bridge')), 'Stop must not touch ws1')
+  assert.match(readFileSync(join(ws2, '.codex-bridge', 'cmp', 'chat.md'), 'utf8'), /## agy @ [^\n]+\nHello from ws2/)
+  assert.equal(rawWakeCalls().length, 1)
+  assert.match(rawWakeCalls()[0][4], /\[agy\] Hello from ws2/)
+
+  // Codex replies in ws2; agy-channel launched from ws1 (simulating run_command CWD) with --cwd ws2 delivers it
+  await run(['hook', 'codex'], JSON.stringify({
+    hook_event_name: 'Stop',
+    cwd: ws2,
+    session_id: 'codex-mw-1',
+    last_assistant_message: '@agy cmp: Reply from ws2',
+  }))
+  const fakeAgentApi = join(DIR, 'fake-agentapi-mw')
+  const agentApiLog = join(DIR, 'agentapi-log-mw.jsonl')
+  rmSync(agentApiLog, { force: true })
+  writeFileSync(fakeAgentApi, `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(process.env.TEST_AGENTAPI_LOG, JSON.stringify(process.argv.slice(2)) + '\\n');
+`)
+  chmodSync(fakeAgentApi, 0o755)
+  await new Promise((resolveDone, rejectDone) => {
+    const p = spawn(process.execPath, [BRIDGE, 'agy-channel', '--bridge', 'cmp', '--cwd', ws2, '--conversation', 'agy-mw-1', '--once'], {
+      cwd: ws1,
+      env: { ...env, CODEX_BRIDGE_AGENTAPI_BIN: fakeAgentApi, TEST_AGENTAPI_LOG: agentApiLog },
+      stdio: 'inherit',
+    })
+    p.on('error', rejectDone)
+    p.on('close', code => (code === 0 ? resolveDone() : rejectDone(new Error(`exit ${code}`))))
+  })
+  const calls = readFileSync(agentApiLog, 'utf8').trim().split('\n').map(JSON.parse)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][2], 'agy-mw-1')
+  assert.match(calls[0][3], /\[codex\] Reply from ws2/)
+  assert.ok(!existsSync(join(ws1, '.codex-bridge')), 'agy-channel --cwd ws2 must not touch ws1')
+})
+
+test('agy multi-workspace fallback: without matching ancestor cwd, resolves to workspace with existing bridge and stays pinned on Stop', async () => {
+  reset()
+  rmSync(WAKE_LOG, { force: true })
+  const ws1 = join(DIR, 'ws-fb-first')
+  const ws2 = join(DIR, 'ws-fb-active')
+  rmSync(ws1, { recursive: true, force: true })
+  rmSync(ws2, { recursive: true, force: true })
+  mkdirSync(ws1, { recursive: true })
+  mkdirSync(ws2, { recursive: true })
+
+  // Codex opens bridge fb in ws2 first
+  await run(['hook', 'codex'], JSON.stringify({
+    hook_event_name: 'UserPromptSubmit',
+    cwd: ws2,
+    session_id: 'codex-fb-1',
+    prompt: 'B-fb:',
+  }))
+
+  const transcript = join(DIR, 'agy-transcript-mw2.jsonl')
+  writeFileSync(transcript, JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: 'B-fb:' }) + '\n')
+
+  // No CODEX_BRIDGE_AGY_CWD (and real ancestor cwd is outside ws1/ws2): should find ws2 via codex.json thread
+  const preOut = JSON.parse(await run(['hook'], JSON.stringify({
+    hookEventName: 'PreInvocation',
+    conversationId: 'agy-mw-2',
+    cwd: ws1,
+    workspacePaths: [ws1, ws2],
+    transcriptPath: transcript,
+    invocationNum: 0,
+    lastUserInput: 'B-fb:',
+  })))
+  assert.match(preOut.injectSteps[0].systemMessage.systemMessage, new RegExp(`--cwd ${ws2.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+  assert.ok(!existsSync(join(ws1, '.codex-bridge')))
+
+  // Stop stays pinned to ws2 via sessions/agy-<hash>.json
+  appendFileSync(transcript, JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', content: '@codex fb: Fallback works' }) + '\n')
+  const stopOut = JSON.parse(await run(['hook'], JSON.stringify({
+    hookEventName: 'Stop',
+    conversationId: 'agy-mw-2',
+    cwd: ws1,
+    workspacePaths: [ws1, ws2],
+    transcriptPath: transcript,
+    terminationReason: 'NO_TOOL_CALL',
+    continuationActive: false,
+  }), wakeEnv))
+  assert.deepEqual(stopOut, {})
+  assert.match(readFileSync(join(ws2, '.codex-bridge', 'fb', 'chat.md'), 'utf8'), /## agy @ [^\n]+\nFallback works/)
+  assert.equal(rawWakeCalls().length, 1)
 })

@@ -27,7 +27,7 @@
  */
 import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { appendFileSync, closeSync, copyFileSync,existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -84,6 +84,75 @@ function claudeSession(id) {
 function claudePid(id) {
   const session = claudeSession(id)
   if (session?.cwd === dirname(ROOT)) return session.pid
+}
+const shellArg = s => (/^[A-Za-z0-9_./:-]+$/.test(s) ? s : `'${s.replaceAll("'", "'\\''")}'`)
+function agyAncestorCwd() {
+  if (process.env.CODEX_BRIDGE_AGY_CWD) return resolve(process.env.CODEX_BRIDGE_AGY_CWD)
+  let pid = process.ppid
+  for (let i = 0; i < 8 && pid > 1; i++) {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+      const start = stat.indexOf('(')
+      const end = stat.lastIndexOf(')')
+      if (start < 0 || end < 0) break
+      const comm = stat.slice(start + 1, end)
+      if (comm === 'agy' || comm === 'antigravity') return resolve(readlinkSync(`/proc/${pid}/cwd`))
+      pid = Number(stat.slice(end + 2).split(' ')[1])
+    } catch { break }
+  }
+}
+function hasCodexThread(dir, name) {
+  const bridgeDir = name === 'default' ? join(dir, '.codex-bridge') : join(dir, '.codex-bridge', name)
+  try {
+    const thread = JSON.parse(readFileSync(join(bridgeDir, 'codex.json'), 'utf8')).thread
+    return typeof thread === 'string' && thread.trim().length > 0
+  } catch { return false }
+}
+function resolveAgyCwd(input, id) {
+  const candidates = []
+  const addCandidate = p => {
+    if (typeof p === 'string' && p.trim()) {
+      const abs = resolve(p)
+      if (!candidates.includes(abs)) candidates.push(abs)
+    }
+  }
+  if (Array.isArray(input.workspacePaths)) {
+    for (const p of input.workspacePaths) addCandidate(p)
+  }
+  addCandidate(input.cwd)
+  if (!candidates.length) addCandidate(process.cwd())
+  if (candidates.length === 1) return candidates[0]
+
+  const anc = agyAncestorCwd()
+  if (anc) {
+    const exact = candidates.find(c => c === anc)
+    if (exact) return exact
+    const parent = candidates
+      .filter(c => (c === '/' ? anc.startsWith('/') : anc.startsWith(c + '/')))
+      .sort((a, b) => b.length - a.length)[0]
+    if (parent) return parent
+  }
+
+  if (id) {
+    const hash = createHash('sha256').update(id).digest('hex')
+    const existing = candidates.find(dir => existsSync(join(dir, '.codex-bridge', 'sessions', `agy-${hash}.json`)))
+    if (existing) return existing
+  }
+
+  if (input.hookEventName === 'PreInvocation') {
+    const requested = namedPrompt(input.lastUserInput)
+    if (requested) {
+      const withCodex = candidates.find(dir => hasCodexThread(dir, requested))
+      if (withCodex) return withCodex
+      const withChat = candidates.find(dir => {
+        const bridgeDir = requested === 'default' ? join(dir, '.codex-bridge') : join(dir, '.codex-bridge', requested)
+        return existsSync(join(bridgeDir, 'chat.md'))
+      })
+      if (withChat) return withChat
+    }
+  }
+
+  return input.cwd ? resolve(input.cwd) : candidates[0]
 }
 function sessionName(side, id) {
   if (!id) return 'default'
@@ -400,7 +469,7 @@ const context = (me, other) =>
 
 function agyContext() {
   const prefix = `@codex${BRIDGE_NAME === 'default' ? ':' : ` ${BRIDGE_NAME}:`}`
-  const channelCmd = `node ${resolve(process.argv[1])} agy-channel${BRIDGE_NAME === 'default' ? '' : ` --bridge ${BRIDGE_NAME}`}`
+  const channelCmd = `node ${resolve(process.argv[1])} agy-channel${BRIDGE_NAME === 'default' ? '' : ` --bridge ${BRIDGE_NAME}`} --cwd ${shellArg(dirname(ROOT))}`
   const channelLive = agyChannelAlive()
   return (
     `Codex Bridge: the user wants you to talk to Codex CLI, which is running in a separate terminal in this same folder. ` +
@@ -706,7 +775,9 @@ async function hook(arg) {
   const me = side(arg, input)
   const eventName = me === 'agy' ? input.hookEventName : input.hook_event_name
   const id = me === 'agy' ? input.conversationId : input.session_id
-  const cwd = (me === 'claude' ? claudeSession(id)?.cwd : undefined) ?? input.cwd ?? process.cwd()
+  const cwd = me === 'agy'
+    ? resolveAgyCwd(input, id)
+    : ((me === 'claude' ? claudeSession(id)?.cwd : undefined) ?? input.cwd ?? process.cwd())
   setDir(cwd)
 
   if (me === 'agy') {
@@ -983,20 +1054,24 @@ function channel(fixedId) {
 async function agyChannel(args) {
   let fixedBridge
   let optConversation
+  let optCwd
   let once = false
+  const usage = 'usage: bridge.mjs agy-channel [--bridge <name>] [--cwd <path>] [--conversation <id>] [--once]'
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--bridge' && args[i + 1] && !args[i + 1].startsWith('--')) {
       if (!validName(args[i + 1])) {
-        console.error('usage: bridge.mjs agy-channel [--bridge <name>] [--conversation <id>] [--once]')
+        console.error(usage)
         process.exit(1)
       }
       fixedBridge = args[++i]
+    } else if (args[i] === '--cwd' && args[i + 1] && !args[i + 1].startsWith('--')) {
+      optCwd = resolve(args[++i])
     } else if (args[i] === '--conversation' && args[i + 1] && !args[i + 1].startsWith('--')) {
       optConversation = args[++i]
     } else if (args[i] === '--once' && !once) {
       once = true
     } else {
-      console.error('usage: bridge.mjs agy-channel [--bridge <name>] [--conversation <id>] [--once]')
+      console.error(usage)
       process.exit(1)
     }
   }
@@ -1022,9 +1097,10 @@ async function agyChannel(args) {
   process.on('SIGINT', () => { cleanup(); process.exit(0) })
   process.on('SIGTERM', () => { cleanup(); process.exit(0) })
 
+  const baseCwd = optCwd || process.cwd()
   const selectBridge = () => {
-    setDir(process.cwd())
-    setDir(process.cwd(), fixedBridge || sessionName('agy', convId))
+    setDir(baseCwd)
+    setDir(baseCwd, fixedBridge || sessionName('agy', convId))
   }
 
   let inFlight = false
@@ -1238,6 +1314,6 @@ switch (cmd) {
     break
   }
   default:
-    console.error('usage: bridge.mjs hook [claude|agy|codex]  |  bridge.mjs channel  |  bridge.mjs agy-channel [--bridge <name>] [--conversation <id>] [--once]  |  bridge.mjs say [--bridge <name>] <text>  |  bridge.mjs send --bridge <name> <message>  |  bridge.mjs relay [--once] [--project <path>]  |  bridge.mjs clear --bridge <name>  |  bridge.mjs wake --thread <UUID> <message>')
+    console.error('usage: bridge.mjs hook [claude|agy|codex]  |  bridge.mjs channel  |  bridge.mjs agy-channel [--bridge <name>] [--cwd <path>] [--conversation <id>] [--once]  |  bridge.mjs say [--bridge <name>] <text>  |  bridge.mjs send --bridge <name> <message>  |  bridge.mjs relay [--once] [--project <path>]  |  bridge.mjs clear --bridge <name>  |  bridge.mjs wake --thread <UUID> <message>')
     process.exit(1)
 }
