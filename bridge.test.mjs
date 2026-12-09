@@ -887,3 +887,286 @@ test('an addressed reply with [WAITING] strips the marker and sends the text', a
   assert.match(codexGot.reason, /\[claude\] hi$/m)
   assert.doesNotMatch(readFileSync(join(BDIR, 's26', 'chat.md'), 'utf8'), /\[WAITING\]/)
 })
+
+test('agy PreInvocation B-a: join emits injectSteps protojson, writes member and peer, and ignores invocationNum > 0', async () => {
+  reset()
+  const transcript = join(DIR, 'agy-transcript-1.jsonl')
+  writeFileSync(transcript, JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: 'B-a: start' }) + '\n')
+
+  const sessionStartOut = JSON.parse(await run(['hook'], JSON.stringify({
+    hookEventName: 'SessionStart',
+    conversationId: 'agy-conv-1',
+    cwd: DIR,
+    transcriptPath: transcript,
+  })))
+  assert.deepEqual(sessionStartOut, {})
+
+  const out = JSON.parse(await run(['hook'], JSON.stringify({
+    hookEventName: 'PreInvocation',
+    conversationId: 'agy-conv-1',
+    cwd: DIR,
+    transcriptPath: transcript,
+    invocationNum: 0,
+    initialNumSteps: 1,
+    lastUserInput: 'B-a: start',
+  })))
+  assert.deepEqual(Object.keys(out), ['injectSteps'])
+  assert.equal(out.injectSteps.length, 1)
+  assert.deepEqual(Object.keys(out.injectSteps[0]), ['systemMessage'])
+  assert.deepEqual(Object.keys(out.injectSteps[0].systemMessage), ['systemMessage'])
+  const msg = out.injectSteps[0].systemMessage.systemMessage
+  assert.match(msg, /bridge a/)
+  assert.match(msg, /@codex a:/)
+  assert.match(msg, /agy-channel --bridge a/)
+  assert.match(msg, /<SYSTEM_MESSAGE>[\s\S]*\[codex\]/)
+
+  assert.equal(JSON.parse(readFileSync(join(BDIR, 'a', 'agy.member.json'), 'utf8')).id, 'agy-conv-1')
+  assert.equal(JSON.parse(readFileSync(join(BDIR, 'a', 'peer.json'), 'utf8')).peer, 'agy')
+  assert.deepEqual(JSON.parse(readFileSync(join(BDIR, 'a', 'agy.json'), 'utf8')), { first: readFileSync(join(BDIR, 'a', 'chat.md'), 'utf8').split('\n')[0], seen: 1 })
+
+  const secondInv = JSON.parse(await run(['hook'], JSON.stringify({
+    hookEventName: 'PreInvocation',
+    conversationId: 'agy-conv-1',
+    cwd: DIR,
+    transcriptPath: transcript,
+    invocationNum: 1,
+    initialNumSteps: 2,
+    lastUserInput: 'B-a: start',
+  })))
+  assert.deepEqual(secondInv, {})
+})
+
+test('agy PreInvocation wake deduplication ignores stale lastUserInput on same USER_INPUT step and triggers on new step', async () => {
+  reset()
+  const transcript = join(DIR, 'agy-transcript-2.jsonl')
+  writeFileSync(transcript, JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: 'B-a: join' }) + '\n')
+
+  const first = JSON.parse(await run(['hook'], JSON.stringify({
+    hookEventName: 'PreInvocation',
+    conversationId: 'agy-conv-2',
+    cwd: DIR,
+    transcriptPath: transcript,
+    invocationNum: 0,
+    initialNumSteps: 1,
+    lastUserInput: 'B-a: join',
+  })))
+  assert.ok(first.injectSteps)
+  const aDir = join(BDIR, 'a')
+  writeFileSync(join(aDir, 'agy.channel'), String(process.pid))
+  appendFileSync(join(aDir, 'chat.md'), '## codex @ 2026-12-09T10:00:00.000Z\nAll set. [DONE]\n\n')
+  const beforeWake = readFileSync(join(aDir, 'chat.md'), 'utf8')
+
+  appendFileSync(transcript, JSON.stringify({ step_index: 2, type: 'SYSTEM_MESSAGE', content: '[codex] All set. [DONE]' }) + '\n')
+  const wakeReplay = JSON.parse(await run(['hook'], JSON.stringify({
+    hookEventName: 'PreInvocation',
+    conversationId: 'agy-conv-2',
+    cwd: DIR,
+    transcriptPath: transcript,
+    invocationNum: 0,
+    initialNumSteps: 3,
+    lastUserInput: 'B-a: join',
+  })))
+  assert.deepEqual(wakeReplay, {})
+  assert.equal(readFileSync(join(aDir, 'chat.md'), 'utf8'), beforeWake)
+
+  appendFileSync(transcript, JSON.stringify({ step_index: 3, type: 'USER_INPUT', content: 'B-a: reopen' }) + '\n')
+  const freshJoin = JSON.parse(await run(['hook'], JSON.stringify({
+    hookEventName: 'PreInvocation',
+    conversationId: 'agy-conv-2',
+    cwd: DIR,
+    transcriptPath: transcript,
+    invocationNum: 0,
+    initialNumSteps: 4,
+    lastUserInput: 'B-a: reopen',
+  })))
+  assert.ok(freshJoin.injectSteps)
+  const afterReopen = readFileSync(join(aDir, 'chat.md'), 'utf8')
+  assert.doesNotMatch(afterReopen, /\[DONE\]/)
+  assert.match(afterReopen, /Antigravity joined bridge a\./)
+})
+
+test('agy Stop reads transcriptPath, wakes Codex with [agy], skips aborted turns, and respects continuationActive on refusal', async () => {
+  reset()
+  rmSync(WAKE_LOG, { force: true })
+  const transcript = join(DIR, 'agy-transcript-3.jsonl')
+  writeFileSync(transcript, JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: 'B-a: join' }) + '\n')
+
+  await run(['hook'], JSON.stringify({
+    hookEventName: 'PreInvocation',
+    conversationId: 'agy-conv-3',
+    cwd: DIR,
+    transcriptPath: transcript,
+    invocationNum: 0,
+    lastUserInput: 'B-a: join',
+  }))
+  await prompt('codex', 'B-a: join', 'codex-agy-3')
+
+  appendFileSync(transcript, JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', content: 'Preamble\n\n@codex a: Check the diff' }) + '\n')
+  const stopOk = JSON.parse(await run(['hook'], JSON.stringify({
+    hookEventName: 'Stop',
+    conversationId: 'agy-conv-3',
+    cwd: DIR,
+    transcriptPath: transcript,
+    terminationReason: 'NO_TOOL_CALL',
+    continuationActive: false,
+    fullyIdle: true,
+  }), wakeEnv))
+  assert.deepEqual(stopOk, {})
+  assert.match(readFileSync(join(BDIR, 'a', 'chat.md'), 'utf8'), /## agy @ [^\n]+\nCheck the diff/)
+  assert.match(rawWakeCalls()[0][4], /^New message from Antigravity via codex-bridge \(wake_id=[0-9a-f-]+\):\n\n\[agy\] Check the diff$/)
+
+  // Aborted / interrupted turn: USER_INPUT or SYSTEM_MESSAGE appears after last PLANNER_RESPONSE
+  appendFileSync(transcript, JSON.stringify({ step_index: 3, type: 'USER_INPUT', content: 'aborted' }) + '\n')
+  const aborted = JSON.parse(await run(['hook'], JSON.stringify({
+    hookEventName: 'Stop',
+    conversationId: 'agy-conv-3',
+    cwd: DIR,
+    transcriptPath: transcript,
+    terminationReason: 'NO_TOOL_CALL',
+    continuationActive: false,
+  }), wakeEnv))
+  assert.deepEqual(aborted, {})
+  assert.equal(rawWakeCalls().length, 1)
+
+  // Non-NO_TOOL_CALL terminationReason is a no-op
+  appendFileSync(transcript, JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', content: '@codex a: ignored' }) + '\n')
+  const toolTurn = JSON.parse(await run(['hook'], JSON.stringify({
+    hookEventName: 'Stop',
+    conversationId: 'agy-conv-3',
+    cwd: DIR,
+    transcriptPath: transcript,
+    terminationReason: 'MAX_TOKENS',
+    continuationActive: false,
+  }), wakeEnv))
+  assert.deepEqual(toolTurn, {})
+  assert.equal(rawWakeCalls().length, 1)
+
+  // Wrong bridge refusal
+  appendFileSync(transcript, JSON.stringify({ step_index: 5, type: 'PLANNER_RESPONSE', content: '@codex other: wrong bridge' }) + '\n')
+  const refused = JSON.parse(await run(['hook'], JSON.stringify({
+    hookEventName: 'Stop',
+    conversationId: 'agy-conv-3',
+    cwd: DIR,
+    transcriptPath: transcript,
+    terminationReason: 'NO_TOOL_CALL',
+    continuationActive: false,
+  }), wakeEnv))
+  assert.deepEqual(Object.keys(refused).sort(), ['decision', 'reason'])
+  assert.equal(refused.decision, 'continue')
+  assert.match(refused.reason, /NOT sent to Codex: it is addressed to bridge other/)
+
+  const refusedWhileContinuing = JSON.parse(await run(['hook'], JSON.stringify({
+    hookEventName: 'Stop',
+    conversationId: 'agy-conv-3',
+    cwd: DIR,
+    transcriptPath: transcript,
+    terminationReason: 'NO_TOOL_CALL',
+    continuationActive: true,
+  }), wakeEnv))
+  assert.deepEqual(refusedWhileContinuing, {})
+})
+
+test('Codex <-> agy round-trip: wake acknowledgement, UserPromptSubmit/SessionStart hints, and @agy Stop forwarding', async () => {
+  reset()
+  rmSync(WAKE_LOG, { force: true })
+  const transcript = join(DIR, 'agy-transcript-4.jsonl')
+  writeFileSync(transcript, JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: 'B-a: join' }) + '\n')
+
+  await run(['hook'], JSON.stringify({
+    hookEventName: 'PreInvocation',
+    conversationId: 'agy-conv-4',
+    cwd: DIR,
+    transcriptPath: transcript,
+    invocationNum: 0,
+    lastUserInput: 'B-a: join',
+  }))
+
+  const codexJoinCtx = await prompt('codex', 'B-a: join', 'codex-agy-4')
+  assert.match(codexJoinCtx, /Antigravity Bridge:/)
+  assert.match(codexJoinCtx, /start your reply with @agy a:/)
+
+  appendFileSync(transcript, JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', content: '@codex a: Ping from agy' }) + '\n')
+  await run(['hook'], JSON.stringify({
+    hookEventName: 'Stop',
+    conversationId: 'agy-conv-4',
+    cwd: DIR,
+    transcriptPath: transcript,
+    terminationReason: 'NO_TOOL_CALL',
+    continuationActive: false,
+  }), wakeEnv)
+
+  const queuedPrompt = rawWakeCalls()[0][4]
+  assert.match(queuedPrompt, /^New message from Antigravity via codex-bridge \(wake_id=[0-9a-f-]+\):\n\n\[agy\] Ping from agy$/)
+  assert.equal(await prompt('codex', queuedPrompt, 'codex-agy-4'), null)
+  assert.equal(await prompt('codex', 'continue', 'codex-agy-4'), null)
+
+  const compactOut = JSON.parse(await sessionStart('compact', 'codex-agy-4'))
+  assert.match(compactOut.hookSpecificOutput.additionalContext, /Last message received from Antigravity:\n\n\[agy\] Ping from agy/)
+  assert.match(compactOut.hookSpecificOutput.additionalContext, /To reply to Antigravity, start your reply with @agy a:/)
+
+  assert.equal(await stop('codex', '@agy a: Pong from codex', 'codex-agy-4'), null)
+  assert.match(readFileSync(join(BDIR, 'a', 'chat.md'), 'utf8'), /## codex @ [^\n]+\nPong from codex/)
+
+  const wrongAgyBridge = await stop('codex', '@agy other: wrong', 'codex-agy-4')
+  assert.equal(wrongAgyBridge.decision, 'block')
+  assert.match(wrongAgyBridge.reason, /NOT sent to Antigravity: it is addressed to bridge other/)
+})
+
+test('agy-channel --once claims agy.channel, delivers unread Codex blocks via agentapi, advances seen, and skips already-delivered blocks', async () => {
+  reset()
+  const fakeAgentApi = join(DIR, 'fake-agentapi')
+  const agentApiLog = join(DIR, 'agentapi-log.jsonl')
+  rmSync(agentApiLog, { force: true })
+  writeFileSync(fakeAgentApi, `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const marker = path.join(process.cwd(), '.codex-bridge', 'a', 'agy.channel');
+fs.appendFileSync(process.env.TEST_AGENTAPI_LOG, JSON.stringify({
+  argv: process.argv.slice(2),
+  markerExists: fs.existsSync(marker),
+  markerPid: fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8') : null,
+}) + '\\n');
+`)
+  chmodSync(fakeAgentApi, 0o755)
+
+  const transcript = join(DIR, 'agy-transcript-5.jsonl')
+  writeFileSync(transcript, JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: 'B-a: join' }) + '\n')
+  await run(['hook'], JSON.stringify({
+    hookEventName: 'PreInvocation',
+    conversationId: 'agy-conv-5',
+    cwd: DIR,
+    transcriptPath: transcript,
+    invocationNum: 0,
+    lastUserInput: 'B-a: join',
+  }))
+  await prompt('codex', 'B-a: join', 'codex-agy-5')
+  await stop('codex', '@agy a: First reply for agy', 'codex-agy-5')
+
+  const chanEnv = { CODEX_BRIDGE_AGENTAPI_BIN: fakeAgentApi, TEST_AGENTAPI_LOG: agentApiLog }
+  await run(['agy-channel', '--bridge', 'a', '--conversation', 'agy-conv-5', '--once'], '', chanEnv)
+
+  const calls = readFileSync(agentApiLog, 'utf8').trim().split('\n').map(JSON.parse)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].markerExists, true)
+  assert.equal(calls[0].argv[0], 'send-message')
+  assert.equal(calls[0].argv[1], '--title=codex-bridge')
+  assert.equal(calls[0].argv[2], 'agy-conv-5')
+  assert.match(calls[0].argv[3], /\[codex\] First reply for agy/)
+  assert.match(calls[0].argv[3], /Bridge a: start your reply with @codex a:/)
+
+  const agyState = JSON.parse(readFileSync(join(BDIR, 'a', 'agy.json'), 'utf8'))
+  assert.equal(agyState.seen, 3)
+
+  // Second run skips already-delivered blocks
+  await run(['agy-channel', '--bridge', 'a', '--conversation', 'agy-conv-5', '--once'], '', chanEnv)
+  const callsAfter = readFileSync(agentApiLog, 'utf8').trim().split('\n').map(JSON.parse)
+  assert.equal(callsAfter.length, 1)
+
+  // Dynamic bridge selection (without --bridge) follows sessionName('agy', convId) and exits 0 on connection refused
+  await stop('codex', '@agy a: Second reply', 'codex-agy-5')
+  const failingAgentApi = join(DIR, 'failing-agentapi')
+  writeFileSync(failingAgentApi, `#!/usr/bin/env node\nconsole.error('rpc error: code = Unavailable desc = connection refused'); process.exit(1);\n`)
+  chmodSync(failingAgentApi, 0o755)
+  await run(['agy-channel', '--conversation', 'agy-conv-5', '--once'], '', { CODEX_BRIDGE_AGENTAPI_BIN: failingAgentApi })
+  assert.ok(!existsSync(join(BDIR, 'a', 'agy.channel')), 'marker should be cleaned up on connection refused exit')
+})

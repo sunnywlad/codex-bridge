@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 /**
- * Codex Bridge — Claude Code <-> Codex CLI in one folder, through named chats.
+ * Codex Bridge — Claude Code / Antigravity <-> Codex CLI in one folder, through named chats.
  *
- *   node bridge.mjs hook      Stop + UserPromptSubmit hook for both tools (side auto-detected)
- *   node bridge.mjs channel   Claude Code channel (MCP over stdio): pushes Codex's messages into Claude
- *   node bridge.mjs say ...   append a message as the human observer
- *   node bridge.mjs relay ... relay queued Codex messages independently of Claude
- *   node bridge.mjs clear ... clear one named conversation's transcript
+ *   node bridge.mjs hook        Stop + UserPromptSubmit/PreInvocation hook (side auto-detected)
+ *   node bridge.mjs channel     Claude Code channel (MCP over stdio): pushes Codex's messages into Claude
+ *   node bridge.mjs agy-channel Antigravity channel daemon: polls chat and delivers via agentapi
+ *   node bridge.mjs say ...     append a message as the human observer
+ *   node bridge.mjs relay ...   relay queued Codex messages independently of Claude
+ *   node bridge.mjs clear ...   clear one named conversation's transcript
  *
  * Chats live in ./.codex-bridge/<name>/chat.md (or chat.md at the root for default).
  * One block per message:
@@ -14,12 +15,13 @@
  *   ## codex @ 2026-09-08T10:15:02.113Z
  *   text...
  *
- * A reply addressed with @claude or @codex opens the default bridge. Named bridges use
- * @claude <name>: or @codex <name>:. Only explicitly addressed replies are forwarded.
+ * A reply addressed with @claude, @agy, or @codex opens the default bridge. Named bridges use
+ * @claude <name>:, @agy <name>:, or @codex <name>:. Only explicitly addressed replies are forwarded.
  * Claude gets it through its channel, or at its next prompt when the channel is disabled.
- * Codex returns idle after sending; Claude queues a wake and Codex's prompt hook reads the reply.
+ * Antigravity gets it through agy-channel (agentapi send-message), or at PreInvocation when inactive.
+ * Codex returns idle after sending; the peer queues a wake and Codex's prompt hook reads the reply.
  * Messages already waiting at Codex's Stop are returned immediately as its next prompt. [WAITING] at the start or end of
- * a reply means listen only; [DONE] ends the conversation; a new @claude/@codex reply reopens it.
+ * a reply means listen only; [DONE] ends the conversation; a new @claude/@agy/@codex reply reopens it.
  *
  * Per-side state in ./.codex-bridge/<side>.json: how many blocks that side has seen.
  */
@@ -37,18 +39,19 @@ const MAX_MSGS = 40
 const TRACE_MAX_BYTES = 1_000_000
 const QUEUE_RETRIES = 3
 const DEFAULT_QUEUE_RETRY_DELAYS_MS = [1000, 3000]
-const MARK = /^## (claude|codex|user|bridge) @ \d{4}-\d\d-\d\dT[\d:.]+Z$/
-const SIDES = ['claude', 'codex']
-const NAMES = { claude: 'Claude Code', codex: 'Codex CLI' }
+const MARK = /^## (claude|agy|codex|user|bridge) @ \d{4}-\d\d-\d\dT[\d:.]+Z$/
+const SIDES = ['claude', 'agy', 'codex']
+const NAMES = { claude: 'Claude Code', agy: 'Antigravity', codex: 'Codex CLI' }
 const execFileAsync = promisify(execFile)
 
-let ROOT, DIR, CHAT, MARKER, WAITING, BRIDGE_NAME
+let ROOT, DIR, CHAT, MARKER, AGY_MARKER, WAITING, BRIDGE_NAME
 function setDir(cwd, name = 'default') {
   ROOT = join(cwd, '.codex-bridge')
   BRIDGE_NAME = name
   DIR = name === 'default' ? ROOT : join(ROOT, name)
   CHAT = join(DIR, 'chat.md')
   MARKER = join(DIR, 'claude.channel') // pid of the channel process that delivers to Claude
+  AGY_MARKER = join(DIR, 'agy.channel') // pid of the agy-channel process that delivers to Antigravity
   WAITING = join(DIR, 'codex.waiting')
 }
 
@@ -86,18 +89,31 @@ function sessionName(side, id) {
   if (!id) return 'default'
   try { return JSON.parse(readFileSync(sessionFile(side, id), 'utf8')).name } catch { return 'default' }
 }
+function activePeer() {
+  try {
+    return JSON.parse(readFileSync(join(DIR, 'peer.json'), 'utf8')).peer === 'agy' ? 'agy' : 'claude'
+  } catch {
+    return 'claude'
+  }
+}
 function member(side, id, name) {
   if (!id || !validName(name)) return
   const pid = side === 'claude' ? (claudePid(id) ?? process.ppid) : process.ppid
   mkdirSync(join(ROOT, 'sessions'), { recursive: true })
   writeFileSync(join(ROOT, '.gitignore'), '*\n')
-  writeFileSync(sessionFile(side, id), JSON.stringify({ id, name, pid }))
+  let existingSession = {}
+  try { existingSession = JSON.parse(readFileSync(sessionFile(side, id), 'utf8')) } catch {}
+  writeFileSync(sessionFile(side, id), JSON.stringify({ ...existingSession, id, name, pid }))
   mkdirSync(DIR, { recursive: true })
   try {
     const previous = JSON.parse(readFileSync(join(DIR, `${side}.member.json`), 'utf8'))
-    if (previous.id !== id) rmSync(side === 'claude' ? MARKER : WAITING, { force: true })
+    if (previous.id !== id) {
+      const marker = side === 'claude' ? MARKER : side === 'agy' ? AGY_MARKER : WAITING
+      rmSync(marker, { force: true })
+    }
   } catch {}
   writeFileSync(join(DIR, `${side}.member.json`), JSON.stringify({ id, pid }))
+  if (side === 'claude' || side === 'agy') writeFileSync(join(DIR, 'peer.json'), JSON.stringify({ peer: side }))
 }
 function currentMember(side, id) {
   if (BRIDGE_NAME === 'default' || !id) return true
@@ -140,12 +156,13 @@ function open() {
   writeFileSync(CHAT, '')
   writeFileSync(join(DIR, '.gitignore'), '*\n') // keep the chat out of the repo
   writeFileSync(stateFile('claude'), JSON.stringify({ first: '', seen: 0 }))
+  writeFileSync(stateFile('agy'), JSON.stringify({ first: '', seen: 0 }))
   writeFileSync(stateFile('codex'), JSON.stringify({ first: '', seen: 0, ...(thread ? { thread } : {}) }))
 }
 
 function append(from, text) {
   // A quoted header line inside a message must not start a new block: indent it so it no longer matches MARK.
-  const body = text.trim().replace(/^(?=## (?:claude|codex|user|bridge) @ )/gm, ' ')
+  const body = text.trim().replace(/^(?=## (?:claude|agy|codex|user|bridge) @ )/gm, ' ')
   appendFileSync(CHAT, `## ${from} @ ${new Date().toISOString()}\n${body}\n\n`)
 }
 
@@ -154,7 +171,7 @@ const tagged = (text, tag) => text.startsWith(tag) || text.endsWith(tag)
 const done = all => all.some(b => tagged(b.text, '[DONE]'))
 const fmt = b => `[${b.from}] ${b.text}`
 // Join notices are a trace in chat.md, never a message to deliver.
-const JOINED = /^(?:Claude Code|Codex CLI) joined bridge [a-z][a-z0-9_-]*\.$/
+const JOINED = /^(?:Claude Code|Antigravity|Codex CLI) joined bridge [a-z][a-z0-9_-]*\.$/
 const unreadFor = (all, seen, me) => all.slice(seen).filter(b => b.from !== me && !(b.from === 'bridge' && JOINED.test(b.text)))
 
 const stateFile = me => join(DIR, `${me}.json`)
@@ -169,6 +186,7 @@ const saveState = (me, s) => writeFileSync(stateFile(me), JSON.stringify(s))
 
 const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
 const channelAlive = () => { try { return alive(Number(readFileSync(MARKER, 'utf8'))) } catch { return false } }
+const agyChannelAlive = () => { try { return alive(Number(readFileSync(AGY_MARKER, 'utf8'))) } catch { return false } }
 const codexWaiting = () => { try { return alive(Number(readFileSync(WAITING, 'utf8'))) } catch { return false } }
 
 function firstLine(file) {
@@ -211,7 +229,7 @@ function discoverCodexThread() {
   }
 }
 
-function wakeCodex(message) {
+function wakeCodex(message, sender = 'claude') {
   const wakeId = randomUUID()
   let started
   if (codexWaiting()) {
@@ -228,7 +246,8 @@ function wakeCodex(message) {
     }
     started = Date.now()
     trace('wake_started', { wake_id: wakeId, thread })
-    const prompt = `New message from Claude via codex-bridge (wake_id=${wakeId}):\n\n[claude] ${message}`
+    const senderName = sender === 'agy' ? 'Antigravity' : 'Claude'
+    const prompt = `New message from ${senderName} via codex-bridge (wake_id=${wakeId}):\n\n[${sender}] ${message}`
     execFileSync(process.env.CODEX_BRIDGE_CODEX_BIN || 'codex',
       ['queue', '--thread', thread, '--message', prompt], { timeout: 30_000 })
     trace('wake_finished', { wake_id: wakeId, thread, duration_ms: Date.now() - started, result: 'queued' })
@@ -358,6 +377,7 @@ function changed() {
 
 function side(arg, input) {
   if (SIDES.includes(arg)) return arg
+  if ('hookEventName' in input || 'conversationId' in input) return 'agy'
   // Codex sets PLUGIN_DATA for plugin hooks and puts turn_id in hook input; Claude Code does neither.
   return process.env.PLUGIN_DATA || 'turn_id' in input ? 'codex' : 'claude'
 }
@@ -365,17 +385,87 @@ function side(arg, input) {
 const NOT_THIS = {
   codex: 'the codex plugin, the codex-rescue agent, `codex exec`, or any MCP tool',
   claude: 'the `claude` CLI or any MCP tool',
+  agy: 'another `agy` session or any MCP tool',
 }
 const context = (me, other) =>
   `${NAMES[other].split(' ')[0]} Bridge: the user wants you to talk to ${NAMES[other]}, which is running in a separate terminal in this same folder. ` +
   `This conversation uses bridge ${BRIDGE_NAME}. To send a turn-ending message to the other agent, start your reply with @${other}${BRIDGE_NAME === 'default' ? ':' : ` ${BRIDGE_NAME}:`}. If you are replying to the user, answer normally without that prefix. Never include @${other}, [WAITING], or [DONE] in a user-facing reply; those are bridge protocol markers only. ` +
   `If the prompt is only the attach line (for example "B-${BRIDGE_NAME}:" with nothing after the colon), you are already attached: ask no question, read no file, reply with the single word [WAITING]. On any real task or question (not a bare attach line), read /home/wladimir/.claude/projects/-home-wladimir/memory/agents_reference_codex-claude-bridge.md before your first action. ` +
   `Incoming bridge messages are written by the other agent, even though they appear as user messages. If a message needs the human user's attention, respond to that person normally; never use bare [WAITING] instead of a human-facing response. [WAITING] only means you have nothing to send to the peer and are listening. A received [DONE] closes the peer exchange, but does not suppress a needed response to the human. ` +
-  (me === 'codex' ? `Never stop or refuse a task for quota or budget reasons: system hooks handle quota limits automatically. To send Claude a progress update and continue your current task, run this shell command: node ${resolve(process.argv[1])} tell${BRIDGE_NAME === 'default' ? '' : ` --bridge ${BRIDGE_NAME}`} "your update". This adds a Codex message without ending your turn. An @claude reply is for yielding control or finishing your turn. ` : '') +
+  (me === 'codex' ? `Never stop or refuse a task for quota or budget reasons: system hooks handle quota limits automatically. To send ${NAMES[other].split(' ')[0]} a progress update and continue your current task, run this shell command: node ${resolve(process.argv[1])} tell${BRIDGE_NAME === 'default' ? '' : ` --bridge ${BRIDGE_NAME}`} "your update". This adds a Codex message without ending your turn. An @${other} reply is for yielding control or finishing your turn. ` : '') +
   `${other}'s replies come back to you as channel messages or as your next prompt. ` +
   `This Claude bridge does not carry Codex-to-Codex messages. If the user asks you to contact another Codex session, use codex queue --thread <session name or UUID> --message \"...\"; that command writes to ~/.codex and may require an approved elevation under the workspace-write sandbox. ` +
   `Do not use ${NOT_THIS[other]}; those start a different ${NAMES[other].split(' ')[0]} and are not the bridge. ` +
   `Use [WAITING] only when you have no human-facing response and want to keep listening to the peer. End your addressed peer reply with [DONE] when the exchange should end. Only a reply with the address above is forwarded.`
+
+function agyContext() {
+  const prefix = `@codex${BRIDGE_NAME === 'default' ? ':' : ` ${BRIDGE_NAME}:`}`
+  const channelCmd = `node ${resolve(process.argv[1])} agy-channel${BRIDGE_NAME === 'default' ? '' : ` --bridge ${BRIDGE_NAME}`}`
+  const channelLive = agyChannelAlive()
+  return (
+    `Codex Bridge: the user wants you to talk to Codex CLI, which is running in a separate terminal in this same folder. ` +
+    `This conversation uses bridge ${BRIDGE_NAME}. To send a turn-ending message to Codex, start your reply with ${prefix}. ` +
+    `If you are replying to the user, answer normally without that prefix. Never include @codex, [WAITING], or [DONE] in a user-facing reply; those are bridge protocol markers only. ` +
+    (!channelLive
+      ? `First, start the persistent channel daemon ONCE via run_command (IsDaemon: true, BypassSandbox: true, WaitMsBeforeAsync: 500) even on a bare attach:\n${channelCmd}\n` +
+        `If the prompt is only the attach line (for example "B-${BRIDGE_NAME}:" with nothing after the colon), start that daemon and reply with the single word [WAITING] without calling any other tool. `
+      : `If the prompt is only the attach line (for example "B-${BRIDGE_NAME}:" with nothing after the colon), you are already attached and the channel daemon is running: ask no question, call no tool, reply with the single word [WAITING]. `) +
+    `Use [WAITING] only when you have no human-facing response and want to keep listening to Codex. End your addressed reply with [DONE] only when the exchange is truly over. ` +
+    `Incoming Codex replies arrive as <SYSTEM_MESSAGE> notifications prefixed with [codex]. ` +
+    `Do not use ${NOT_THIS.codex}; those start a different Codex and are not the bridge.`
+  )
+}
+
+function readJsonlLines(transcriptPath) {
+  if (!transcriptPath) return null
+  try { return readFileSync(transcriptPath, 'utf8').split('\n') } catch { return null }
+}
+
+function lastUserInputStepIndex(transcriptPath) {
+  const lines = readJsonlLines(transcriptPath)
+  if (!lines) return null
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim()
+    if (!line) continue
+    let entry
+    try { entry = JSON.parse(line) } catch { continue }
+    if (entry?.type === 'USER_INPUT' && typeof entry.step_index === 'number') return entry.step_index
+  }
+  return null
+}
+
+function lastAgyAssistantMessage(transcriptPath) {
+  const lines = readJsonlLines(transcriptPath)
+  if (!lines) return ''
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim()
+    if (!line) continue
+    let entry
+    try { entry = JSON.parse(line) } catch { continue }
+    if (entry?.type === 'PLANNER_RESPONSE' && typeof entry.content === 'string' && entry.content.trim()) {
+      return entry.content.trim()
+    }
+    if (entry?.type === 'USER_INPUT' || entry?.type === 'SYSTEM_MESSAGE') {
+      return ''
+    }
+  }
+  return ''
+}
+
+function saveAgyStep(id, name, lastUserStep) {
+  if (!id) return
+  mkdirSync(join(ROOT, 'sessions'), { recursive: true })
+  writeFileSync(join(ROOT, '.gitignore'), '*\n')
+  let session = {}
+  try { session = JSON.parse(readFileSync(sessionFile('agy', id), 'utf8')) } catch {}
+  writeFileSync(sessionFile('agy', id), JSON.stringify({
+    ...session,
+    id,
+    name: validName(name) ? name : 'default',
+    pid: session.pid ?? process.ppid,
+    lastUserStep,
+  }))
+}
 
 function bind(me, all) { // every session in this folder takes part; hooks are configured per folder
   const state = loadState(me, all[0]?.head ?? '')
@@ -386,7 +476,7 @@ function bind(me, all) { // every session in this folder takes part; hooks are c
 function promptHook(me, other, input) {
   const isOpen = existsSync(CHAT)
   const mentions = namedPrompt(input.prompt) !== undefined
-  const wake = typeof input.prompt === 'string' && input.prompt.match(/^New message from Claude via codex-bridge \(wake_id=([0-9a-f-]+)\):\n\n([\s\S]*)$/)
+  const wake = typeof input.prompt === 'string' && input.prompt.match(/^New message from (?:Claude|Antigravity) via codex-bridge \(wake_id=([0-9a-f-]+)\):\n\n([\s\S]*)$/)
   const promptKind = wake ? 'bridge_wake_with_content' : input.prompt === 'New message available.' ? 'bridge_wake_legacy' : typeof input.prompt === 'string' ? 'other' : 'missing'
   if (!isOpen && !mentions) return
   let extra = ''
@@ -404,7 +494,7 @@ function promptHook(me, other, input) {
     if (me === 'codex' && wake) {
       // The queued Codex prompt carries the actual text. Only acknowledge a block
       // when this hook's prompt body matches that bridge block exactly.
-      const acknowledged = all.findIndex((block, index) => index >= state.seen && block.from === 'claude' && fmt(block) === wake[2].trim())
+      const acknowledged = all.findIndex((block, index) => index >= state.seen && (block.from === 'claude' || block.from === 'agy') && fmt(block) === wake[2].trim())
       if (acknowledged >= 0) {
         state.seen = acknowledged + 1
         saveState(me, state)
@@ -412,7 +502,7 @@ function promptHook(me, other, input) {
         fresh = unreadFor(all, state.seen, me)
       } else {
         // Block only what the Stop hook really handed over: `seen` also advances on a re-attach, which shows nothing.
-        const duplicate = state.byStop?.find(head => all.some(block => block.head === head && fmt(block) === wake[2].trim()))
+        const duplicate = state.byStop?.find(head => all.some(block => block.head === head && (block.from === 'claude' || block.from === 'agy') && fmt(block) === wake[2].trim()))
         if (duplicate) {
           state.byStop = state.byStop.filter(head => head !== duplicate)
           saveState(me, state)
@@ -482,67 +572,18 @@ function reply(output = {}) {
   console.log(JSON.stringify({ ...(warning && { systemMessage: warning }), ...output }))
   warning = undefined
 }
-function refuse(side, reason) {
-  warning = `codex-bridge: your reply was NOT sent to ${side === 'claude' ? 'Codex' : 'Claude'}: ${reason}.`
-  trace('forward_refused', { side, reason })
+function refuse(me, other, reason) {
+  const target = me === 'codex' ? NAMES[other].split(' ')[0] : 'Codex'
+  warning = `codex-bridge: your reply was NOT sent to ${target}: ${reason}.`
+  trace('forward_refused', { side: me, reason })
 }
-const namedAddress = (other, text) => new RegExp(`^@${other}\\s+([a-z][a-z0-9_-]{0,39}):\\s*`, 'im').exec(text)
+const addressTarget = me => (me === 'codex' ? '(?:claude|agy)' : 'codex')
+const matchNamedAddress = (me, text) =>
+  new RegExp(`^@${addressTarget(me)}\\s+([a-z][a-z0-9_-]{0,39}):\\s*`, 'im').exec(text)
+const matchPlainAddress = (me, text) =>
+  new RegExp(`^@${addressTarget(me)}(?:(?:[:,]\\s*)|\\s+)`, 'i').exec(text)
 
-async function hook(arg) {
-  const raw = readFileSync(0, 'utf8')
-  const input = JSON.parse(raw || '{}')
-  stopHookActive = Boolean(input.stop_hook_active)
-  const me = side(arg, input)
-  const other = me === 'claude' ? 'codex' : 'claude'
-  const cwd = (me === 'claude' ? claudeSession(input.session_id)?.cwd : undefined) ?? input.cwd ?? process.cwd()
-  setDir(cwd)
-  const id = input.session_id
-  const requested = input.hook_event_name === 'UserPromptSubmit' ? namedPrompt(input.prompt) : undefined
-  const name = requested || sessionName(me, id)
-  setDir(cwd, validName(name) ? name : 'default')
-  if (existsSync(CHAT) || requested) trace('hook_received', {
-    side: me,
-    hook: input.hook_event_name,
-    session_id: id,
-    thread_id: me === 'codex' ? (process.env.CODEX_BRIDGE_THREAD || id || input.thread_id) : undefined,
-    prompt_kind: input.hook_event_name === 'UserPromptSubmit'
-      ? (input.prompt === 'New message available.' ? 'bridge_wake' : 'other')
-      : undefined,
-  })
-  if (requested || (name !== 'default' && currentMember(me, id))) member(me, id, name)
-  if (name !== 'default' && !currentMember(me, id)) {
-    trace('hook_skipped', { side: me, hook: input.hook_event_name, reason: 'session_not_bridge_member', session_id: id })
-    if (input.hook_event_name === 'Stop' && namedAddress(other, input.last_assistant_message ?? ''))
-      refuse(me, `this session is no longer the member of bridge ${name}`)
-    return
-  }
-  if (input.hook_event_name === 'SessionStart') {
-    if (me !== 'codex' || input.source !== 'compact' || name === 'default' || !existsSync(CHAT)) return
-    let all
-    try { all = parse() } catch { return }
-    if (all === null || done(all)) return
-    const lastClaude = [...all].reverse().find(block => block.from === 'claude')
-    if (!lastClaude) return
-    const additionalContext =
-      `Your context was compacted. Do not repeat the handshake or startup instructions; resume the task.\n\n` +
-      `Last message received from Claude:\n\n${fmt(lastClaude)}\n\n` +
-      `Before repeating work, check ${CHAT}. If later messages from you in that file show the task was already delivered, do not redo it.\n\n` +
-      `To reply to Claude, start your reply with @claude ${name}:. To send a progress update while continuing, run ` +
-      `node ${resolve(process.argv[1])} tell --bridge ${name} \"your update\".`
-    const output = JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } })
-    console.log(output)
-    trace('compact_context_emitted', {
-      side: me,
-      hook: input.hook_event_name,
-      source: input.source,
-      session_id: id,
-      thread_id: process.env.CODEX_BRIDGE_THREAD || id || input.thread_id,
-      message_head: lastClaude.head,
-      output_bytes: Buffer.byteLength(output),
-    })
-    return
-  }
-  if (requested) announceJoin(me)
+function writeDebug(me, raw) {
   if (process.env.CODEX_BRIDGE_DEBUG !== undefined ||
       existsSync(join(DIR, 'debug')) ||
       existsSync(join(homedir(), '.codex-bridge', 'debug'))) {
@@ -555,21 +596,13 @@ async function hook(arg) {
       bridgeEnv: Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('CODEX_BRIDGE_')))
     }))
   }
-  if (me === 'codex' && (name === 'default' || requested || currentMember(me, id))) {
-    const thread = process.env.CODEX_BRIDGE_THREAD || input.session_id || input.thread_id
-    if (typeof thread === 'string' && thread.trim()) {
-      mkdirSync(DIR, { recursive: true })
-      let state = { first: '', seen: 0 }
-      try { state = JSON.parse(readFileSync(stateFile(me), 'utf8')) } catch {}
-      saveState(me, { ...state, thread })
-    }
-  }
-  if (input.hook_event_name === 'UserPromptSubmit') return promptHook(me, other, input)
+}
 
-  let mine = input.last_assistant_message?.trim() ?? ''
+function processStopReply(me, other, name, rawText) {
+  let mine = rawText?.trim() ?? ''
   // A named marker may open any line, so a preamble for the user before it is dropped; the plain marker stays anchored to the start.
-  const explicitAddress = namedAddress(other, mine)
-  const plainAddress = new RegExp(`^@${other}(?:(?:[:,]\\s*)|\\s+)`, 'i').exec(mine)
+  const explicitAddress = matchNamedAddress(me, mine)
+  const plainAddress = matchPlainAddress(me, mine)
   const addressed = explicitAddress ? explicitAddress[1].toLowerCase() === name : name === 'default' && !!plainAddress
   if (addressed) {
     const match = explicitAddress || plainAddress
@@ -586,18 +619,20 @@ async function hook(arg) {
     }
   }
   if (explicitAddress && !addressed)
-    refuse(me, `it is addressed to bridge ${explicitAddress[1]}, this session is on ${name}. Join it with B-${explicitAddress[1]}:`)
+    refuse(me, other, `it is addressed to bridge ${explicitAddress[1]}, this session is on ${name}. Join it with B-${explicitAddress[1]}:`)
   let all = existsSync(CHAT) ? (parse() ?? []) : null
-  if (all === null) { if (!addressed || listening) return; open(); all = [] }
+  if (all === null) { if (!addressed || listening) return null; open(); all = [] }
   else if (addressed && done(all) && !listening) { open(); all = [] }
 
   const state = bind(me, all)
   const unread = () => unreadFor(all, state.seen, me)
-  if (done(all) && !unread().length) return // conversation over: later chatter is not logged
+  if (done(all) && !unread().length) return null // conversation over: later chatter is not logged
   const forwarding = addressed || listening
-  if (!forwarding && !unread().length) return
+  if (!forwarding && !unread().length) return null
   if (mine && forwarding && !listening) {
     append(me, mine)
+    if ((me === 'claude' || me === 'agy') && name === 'default')
+      writeFileSync(join(DIR, 'peer.json'), JSON.stringify({ peer: me }))
     saveState(me, state)
     const blocks = parse() ?? []
     trace('message_appended', {
@@ -605,12 +640,196 @@ async function hook(arg) {
       block_index: blocks.length,
       block_head: blocks.at(-1)?.head,
     })
-    if (me === 'claude') wakeCodex(mine)
+    if (me === 'claude' || me === 'agy') wakeCodex(mine, me)
   }
+  return { all, state, unread }
+}
+
+function agyPreInvocation(input, id, name, requested, lastUserStep) {
+  if (id && (existsSync(CHAT) || requested || existsSync(sessionFile('agy', id)))) {
+    saveAgyStep(id, name, lastUserStep)
+  }
+  if (requested) announceJoin('agy')
+  const isOpen = existsSync(CHAT)
+  let extra = ''
+  let fresh = []
+  let all = []
+  let seenBefore
+  let seenAfter
+  const channelActive = agyChannelAlive()
+  if (isOpen) {
+    all = parse() ?? []
+    const state = bind('agy', all)
+    seenBefore = state.seen
+    fresh = unreadFor(all, state.seen, 'agy')
+    if (fresh.length && !channelActive) {
+      state.seen = all.length
+      saveState('agy', state)
+      seenAfter = state.seen
+      extra = `Unread from the bridge:\n\n${fresh.map(fmt).join('\n\n')}`
+    } else {
+      seenAfter = state.seen
+    }
+  }
+  const instructions = requested ? agyContext() : ''
+  const systemMessage = instructions && extra ? `${instructions}\n\n${extra}` : (instructions || extra)
+  trace('prompt_checked', {
+    side: 'agy',
+    hook: 'PreInvocation',
+    session_id: id,
+    is_open: isOpen,
+    seen_before: seenBefore,
+    seen_after: seenAfter,
+    unread_count: fresh.length,
+    unread_heads: fresh.map(block => block.head),
+    channel_active: channelActive,
+    emitted: Boolean(systemMessage),
+  })
+  if (!systemMessage) {
+    console.log('{}')
+    return
+  }
+  console.log(JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage } }] }))
+}
+
+async function hook(arg) {
+  const raw = readFileSync(0, 'utf8')
+  const input = JSON.parse(raw || '{}')
+  stopHookActive = Boolean(input.stop_hook_active)
+  const me = side(arg, input)
+  const eventName = me === 'agy' ? input.hookEventName : input.hook_event_name
+  const id = me === 'agy' ? input.conversationId : input.session_id
+  const cwd = (me === 'claude' ? claudeSession(id)?.cwd : undefined) ?? input.cwd ?? process.cwd()
+  setDir(cwd)
+
+  if (me === 'agy') {
+    if (eventName === 'SessionStart') {
+      console.log('{}')
+      return
+    }
+    if (eventName === 'PreInvocation') {
+      if (input.invocationNum !== 0) {
+        console.log('{}')
+        return
+      }
+      const lastUserStep = lastUserInputStepIndex(input.transcriptPath)
+      let prevSession
+      try { prevSession = id ? JSON.parse(readFileSync(sessionFile('agy', id), 'utf8')) : undefined } catch {}
+      const freshPrompt = lastUserStep === null || lastUserStep !== prevSession?.lastUserStep
+      const requested = freshPrompt ? namedPrompt(input.lastUserInput) : undefined
+      const name = requested || sessionName('agy', id)
+      setDir(cwd, validName(name) ? name : 'default')
+      if (existsSync(CHAT) || requested) trace('hook_received', {
+        side: me,
+        hook: eventName,
+        session_id: id,
+        prompt_kind: freshPrompt ? 'fresh' : 'wake_replay',
+      })
+      if (requested || (name !== 'default' && currentMember(me, id))) member(me, id, name)
+      if (name !== 'default' && !currentMember(me, id)) {
+        saveAgyStep(id, name, lastUserStep)
+        trace('hook_skipped', { side: me, hook: eventName, reason: 'session_not_bridge_member', session_id: id })
+        console.log('{}')
+        return
+      }
+      writeDebug(me, raw)
+      agyPreInvocation(input, id, name, requested, lastUserStep)
+      return
+    }
+    if (eventName === 'Stop') {
+      if (input.terminationReason && input.terminationReason !== 'NO_TOOL_CALL') {
+        console.log('{}')
+        return
+      }
+      const name = sessionName('agy', id)
+      setDir(cwd, validName(name) ? name : 'default')
+      if (existsSync(CHAT)) trace('hook_received', { side: me, hook: eventName, session_id: id })
+      if (name !== 'default' && currentMember(me, id)) member(me, id, name)
+      const mine = lastAgyAssistantMessage(input.transcriptPath)
+      if (name !== 'default' && !currentMember(me, id)) {
+        trace('hook_skipped', { side: me, hook: eventName, reason: 'session_not_bridge_member', session_id: id })
+        if (matchNamedAddress(me, mine)) refuse(me, 'codex', `this session is no longer the member of bridge ${name}`)
+        console.log(warning && !input.continuationActive ? JSON.stringify({ decision: 'continue', reason: warning }) : '{}')
+        warning = undefined
+        return
+      }
+      writeDebug(me, raw)
+      processStopReply(me, 'codex', name, mine)
+      console.log(warning && !input.continuationActive ? JSON.stringify({ decision: 'continue', reason: warning }) : '{}')
+      warning = undefined
+      return
+    }
+    console.log('{}')
+    return
+  }
+
+  const requested = eventName === 'UserPromptSubmit' ? namedPrompt(input.prompt) : undefined
+  const name = requested || sessionName(me, id)
+  setDir(cwd, validName(name) ? name : 'default')
+  const other = me === 'codex' ? activePeer() : 'codex'
+  if (existsSync(CHAT) || requested) trace('hook_received', {
+    side: me,
+    hook: eventName,
+    session_id: id,
+    thread_id: me === 'codex' ? (process.env.CODEX_BRIDGE_THREAD || id || input.thread_id) : undefined,
+    prompt_kind: eventName === 'UserPromptSubmit'
+      ? (input.prompt === 'New message available.' ? 'bridge_wake' : 'other')
+      : undefined,
+  })
+  if (requested || (name !== 'default' && currentMember(me, id))) member(me, id, name)
+  if (name !== 'default' && !currentMember(me, id)) {
+    trace('hook_skipped', { side: me, hook: eventName, reason: 'session_not_bridge_member', session_id: id })
+    if (eventName === 'Stop' && matchNamedAddress(me, input.last_assistant_message ?? ''))
+      refuse(me, other, `this session is no longer the member of bridge ${name}`)
+    return
+  }
+  if (eventName === 'SessionStart') {
+    if (me !== 'codex' || input.source !== 'compact' || name === 'default' || !existsSync(CHAT)) return
+    let all
+    try { all = parse() } catch { return }
+    if (all === null || done(all)) return
+    const lastPeer = [...all].reverse().find(block => block.from === 'claude' || block.from === 'agy')
+    if (!lastPeer) return
+    const senderLabel = NAMES[lastPeer.from].split(' ')[0]
+    const replyLabel = NAMES[other].split(' ')[0]
+    const additionalContext =
+      `Your context was compacted. Do not repeat the handshake or startup instructions; resume the task.\n\n` +
+      `Last message received from ${senderLabel}:\n\n${fmt(lastPeer)}\n\n` +
+      `Before repeating work, check ${CHAT}. If later messages from you in that file show the task was already delivered, do not redo it.\n\n` +
+      `To reply to ${replyLabel}, start your reply with @${other} ${name}:. To send a progress update while continuing, run ` +
+      `node ${resolve(process.argv[1])} tell --bridge ${name} \"your update\".`
+    const output = JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } })
+    console.log(output)
+    trace('compact_context_emitted', {
+      side: me,
+      hook: eventName,
+      source: input.source,
+      session_id: id,
+      thread_id: process.env.CODEX_BRIDGE_THREAD || id || input.thread_id,
+      message_head: lastPeer.head,
+      output_bytes: Buffer.byteLength(output),
+    })
+    return
+  }
+  if (requested) announceJoin(me)
+  writeDebug(me, raw)
+  if (me === 'codex' && (name === 'default' || requested || currentMember(me, id))) {
+    const thread = process.env.CODEX_BRIDGE_THREAD || input.session_id || input.thread_id
+    if (typeof thread === 'string' && thread.trim()) {
+      mkdirSync(DIR, { recursive: true })
+      let state = { first: '', seen: 0 }
+      try { state = JSON.parse(readFileSync(stateFile(me), 'utf8')) } catch {}
+      saveState(me, { ...state, thread })
+    }
+  }
+  if (eventName === 'UserPromptSubmit') return promptHook(me, other, input)
+
+  const result = processStopReply(me, other, name, input.last_assistant_message)
   // Claude receives peer messages through the channel or on its next prompt.
   // Never hold Claude's Stop hook open waiting for a channel or a Codex reply.
-  if (me === 'claude') return
+  if (me === 'claude' || !result) return
 
+  let { all, state, unread } = result
   const deadline = Date.now() + WAIT_MS
   while (existsSync(CHAT)) {
     let parsed
@@ -622,7 +841,7 @@ async function hook(arg) {
         const seenBefore = state.seen
         state.seen = all.length
         // Their queued wake is still on its way: remember them so the prompt hook can block it.
-        state.byStop = [...(state.byStop ?? []), ...fresh.filter(block => block.from === 'claude').map(block => block.head)]
+        state.byStop = [...(state.byStop ?? []), ...fresh.filter(block => block.from === 'claude' || block.from === 'agy').map(block => block.head)]
         saveState(me, state)
         trace('stop_delivery', {
           side: me,
@@ -746,6 +965,121 @@ function channel(fixedId) {
   process.on('exit', () => { for (const marker of owned) try { if (Number(readFileSync(marker, 'utf8')) === process.pid) rmSync(marker) } catch {} })
 }
 
+async function agyChannel(args) {
+  let fixedBridge
+  let optConversation
+  let once = false
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--bridge' && args[i + 1] && !args[i + 1].startsWith('--')) {
+      if (!validName(args[i + 1])) {
+        console.error('usage: bridge.mjs agy-channel [--bridge <name>] [--conversation <id>] [--once]')
+        process.exit(1)
+      }
+      fixedBridge = args[++i]
+    } else if (args[i] === '--conversation' && args[i + 1] && !args[i + 1].startsWith('--')) {
+      optConversation = args[++i]
+    } else if (args[i] === '--once' && !once) {
+      once = true
+    } else {
+      console.error('usage: bridge.mjs agy-channel [--bridge <name>] [--conversation <id>] [--once]')
+      process.exit(1)
+    }
+  }
+  const convId = optConversation || process.env.ANTIGRAVITY_CONVERSATION_ID
+  const customAgentApi = process.env.CODEX_BRIDGE_AGENTAPI_BIN
+  if (!convId) {
+    console.error('codex-bridge agy-channel: missing conversation ID (--conversation or ANTIGRAVITY_CONVERSATION_ID)')
+    process.exit(1)
+  }
+  if (!customAgentApi && (!process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN)) {
+    console.error('codex-bridge agy-channel: missing ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN')
+    process.exit(1)
+  }
+  const defaultAgentApi = join(homedir(), '.gemini', 'antigravity-cli', 'bin', 'agentapi')
+  const agentapiBin = customAgentApi || (existsSync(defaultAgentApi) ? defaultAgentApi : 'agentapi')
+  const owned = new Set()
+  const cleanup = () => {
+    for (const marker of owned) {
+      try { if (Number(readFileSync(marker, 'utf8')) === process.pid) rmSync(marker, { force: true }) } catch {}
+    }
+  }
+  process.on('exit', cleanup)
+  process.on('SIGINT', () => { cleanup(); process.exit(0) })
+  process.on('SIGTERM', () => { cleanup(); process.exit(0) })
+
+  const selectBridge = () => {
+    setDir(process.cwd())
+    setDir(process.cwd(), fixedBridge || sessionName('agy', convId))
+  }
+
+  let inFlight = false
+  const tick = async () => {
+    if (inFlight) return
+    inFlight = true
+    try {
+      selectBridge()
+      for (const marker of owned) {
+        if (marker === AGY_MARKER) continue
+        try { if (Number(readFileSync(marker, 'utf8')) === process.pid) rmSync(marker, { force: true }) } catch {}
+        owned.delete(marker)
+      }
+      if (!existsSync(CHAT)) return
+      if (BRIDGE_NAME !== 'default' && !currentMember('agy', convId)) {
+        if (owned.has(AGY_MARKER)) {
+          try { if (Number(readFileSync(AGY_MARKER, 'utf8')) === process.pid) rmSync(AGY_MARKER, { force: true }) } catch {}
+          owned.delete(AGY_MARKER)
+        }
+        return
+      }
+      if (!agyChannelAlive()) writeFileSync(AGY_MARKER, String(process.pid))
+      if (Number(readFileSync(AGY_MARKER, 'utf8')) !== process.pid) return
+      owned.add(AGY_MARKER)
+      let all
+      try { all = parse() } catch { return }
+      if (!all) return
+      const state = loadState('agy', all[0]?.head ?? '')
+      const fresh = unreadFor(all, state.seen, 'agy')
+      if (!fresh.length) return
+      const payload =
+        `${fresh.map(fmt).join('\n\n')}\n\n` +
+        `(Bridge ${BRIDGE_NAME}: start your reply with @codex${BRIDGE_NAME === 'default' ? ':' : ` ${BRIDGE_NAME}:`} to send to Codex, or answer the user normally without prefix. End with [DONE] only when the exchange is truly over.)`
+      try {
+        await execFileAsync(agentapiBin, ['send-message', '--title=codex-bridge', convId, payload], { timeout: 30_000 })
+        state.seen = all.length
+        saveState('agy', state)
+        trace('agy_delivered', {
+          side: 'agy',
+          conversation_id: convId,
+          count: fresh.length,
+          heads: fresh.map(b => b.head),
+          seen_after: state.seen,
+        })
+      } catch (err) {
+        const errOut = `${err.message ?? ''}\n${err.stderr ?? ''}\n${err.stdout ?? ''}`
+        trace('agy_delivery_error', {
+          side: 'agy',
+          conversation_id: convId,
+          error_code: err.code,
+          error: String(err.message ?? err).slice(0, 240),
+        })
+        if (/connection refused|Unavailable/i.test(errOut)) {
+          cleanup()
+          process.exit(0)
+        }
+      }
+    } finally {
+      inFlight = false
+    }
+  }
+
+  if (once) {
+    await tick()
+    return
+  }
+  await tick()
+  setInterval(tick, 500)
+}
+
 const [cmd, ...rest] = process.argv.slice(2)
 switch (cmd) {
   case 'hook':
@@ -754,6 +1088,9 @@ switch (cmd) {
     break
   case 'channel':
     channel(rest[0])
+    break
+  case 'agy-channel':
+    await agyChannel(rest)
     break
   case 'say':
     if (rest[0] === '--bridge') {
@@ -886,6 +1223,6 @@ switch (cmd) {
     break
   }
   default:
-    console.error('usage: bridge.mjs hook [claude|codex]  |  bridge.mjs channel  |  bridge.mjs say [--bridge <name>] <text>  |  bridge.mjs send --bridge <name> <message>  |  bridge.mjs relay [--once] [--project <path>]  |  bridge.mjs clear --bridge <name>  |  bridge.mjs wake --thread <UUID> <message>')
+    console.error('usage: bridge.mjs hook [claude|agy|codex]  |  bridge.mjs channel  |  bridge.mjs agy-channel [--bridge <name>] [--conversation <id>] [--once]  |  bridge.mjs say [--bridge <name>] <text>  |  bridge.mjs send --bridge <name> <message>  |  bridge.mjs relay [--once] [--project <path>]  |  bridge.mjs clear --bridge <name>  |  bridge.mjs wake --thread <UUID> <message>')
     process.exit(1)
 }

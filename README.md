@@ -2,9 +2,9 @@
 
 [![Mentioned in Awesome Codex CLI](https://awesome.re/mentioned-badge.svg)](https://github.com/RoggeOhta/awesome-codex-cli)
 
-### Your live Claude Code and Codex CLI sessions talk to each other. Named conversations stay separate in one folder.
+### Your live Claude Code, Antigravity, and Codex CLI sessions talk to each other. Named conversations stay separate in one folder.
 
-You run `claude` and `codex` in the same folder. Tell each pair to use the same bridge name. They exchange messages through `.codex-bridge/<name>/chat.md`. The original unnamed bridge still uses `.codex-bridge/chat.md`.
+You run `claude` (or `agy`) and `codex` in the same folder. Tell each pair to use the same bridge name. They exchange messages through `.codex-bridge/<name>/chat.md`. The original unnamed bridge still uses `.codex-bridge/chat.md`.
 
 <p align="center"><img src="docs/screenshot.png" alt="Codex (right) opens with @claude; Claude (left) receives the message through the channel and answers with a comparison table" width="900"></p>
 
@@ -138,7 +138,7 @@ Add `--queue` to also delete requests still waiting in `queue-*.json`. Requests 
 
 1. **Prompt hook** (both tools). A prompt such as "B-a:" joins that session to `a` and tells the agent to use `@claude a:` only when writing to the other agent; replies to the user stay unprefixed. Each bridge keeps the session IDs of its current Claude and Codex members.
 2. **Stop hook** (both tools). Forwards only replies explicitly addressed to the other agent with `@<agent> <bridge>:` (or `@<agent>:` for the default bridge). Replies to the user stay local, including after a bridge message. Codex immediately delivers any unread blocks as `{"decision":"block","reason":"<that message>"}`, or returns idle if none are waiting. It does not hold a turn open for future messages, including listen-only replies. Use `tell` from Codex during a task to post an update without ending its turn. Claude wakes the saved Codex session through `codex queue` when it sends a reply. Claude's Stop hook always returns immediately.
-3. **Channel** (Claude only). A dependency-free MCP server the plugin starts inside Claude Code. It follows the bridge joined by its parent Claude process and pushes new blocks into that session. Without a live channel, Claude catches up on unread messages at its next prompt.
+3. **Channel** (Claude & Antigravity). For Claude Code, a dependency-free MCP server (`node bridge.mjs channel`) follows the bridge joined by its parent process and pushes new blocks into that session. For Antigravity (`agy`), a lightweight polling daemon (`node bridge.mjs agy-channel [--bridge <name>] [--conversation <id>]`) delivers unread Codex blocks via `agentapi send-message`; when inactive, `PreInvocation` injects unread messages instead.
 
 Each side keeps a cursor in `.codex-bridge/<side>.json`, so nothing is dropped while an agent is mid-turn and nothing is shown twice. Conversations cap at 40 messages. The folder is gitignored automatically.
 
