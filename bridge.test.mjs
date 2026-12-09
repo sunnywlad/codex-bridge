@@ -1097,12 +1097,17 @@ test('Codex <-> agy round-trip: wake acknowledgement, UserPromptSubmit/SessionSt
 
   const queuedPrompt = rawWakeCalls()[0][4]
   assert.match(queuedPrompt, /^New message from Antigravity via codex-bridge \(wake_id=[0-9a-f-]+\):\n\n\[agy\] Ping from agy$/)
-  assert.equal(await prompt('codex', queuedPrompt, 'codex-agy-4'), null)
+  const wakeCtx = await prompt('codex', queuedPrompt, 'codex-agy-4')
+  assert.match(wakeCtx, /start your reply with @agy a: \(not @claude\)/)
   assert.equal(await prompt('codex', 'continue', 'codex-agy-4'), null)
 
   const compactOut = JSON.parse(await sessionStart('compact', 'codex-agy-4'))
   assert.match(compactOut.hookSpecificOutput.additionalContext, /Last message received from Antigravity:\n\n\[agy\] Ping from agy/)
   assert.match(compactOut.hookSpecificOutput.additionalContext, /To reply to Antigravity, start your reply with @agy a:/)
+
+  const wrongPeerReply = await stop('codex', '@claude a: Wrong prefix', 'codex-agy-4')
+  assert.equal(wrongPeerReply.decision, 'block')
+  assert.match(wrongPeerReply.reason, /paired with Antigravity; use @agy a:/)
 
   assert.equal(await stop('codex', '@agy a: Pong from codex', 'codex-agy-4'), null)
   assert.match(readFileSync(join(BDIR, 'a', 'chat.md'), 'utf8'), /## codex @ [^\n]+\nPong from codex/)

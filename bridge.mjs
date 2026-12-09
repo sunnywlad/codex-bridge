@@ -528,7 +528,10 @@ function promptHook(me, other, input) {
     }
   }
   const instructions = mentions ? context(me, other) : ''
-  const additionalContext = instructions + extra
+  const wakeHint = me === 'codex' && wake && other === 'agy'
+    ? `This bridge is paired with Antigravity: start your reply with @agy${BRIDGE_NAME === 'default' ? ':' : ` ${BRIDGE_NAME}:`} (not @claude).`
+    : ''
+  const additionalContext = [instructions, wakeHint].filter(Boolean).join('\n\n') + extra
   if (!additionalContext) {
     trace('prompt_checked', {
       side: me,
@@ -579,9 +582,9 @@ function refuse(me, other, reason) {
 }
 const addressTarget = me => (me === 'codex' ? '(?:claude|agy)' : 'codex')
 const matchNamedAddress = (me, text) =>
-  new RegExp(`^@${addressTarget(me)}\\s+([a-z][a-z0-9_-]{0,39}):\\s*`, 'im').exec(text)
+  new RegExp(`^@(${addressTarget(me)})\\s+([a-z][a-z0-9_-]{0,39}):\\s*`, 'im').exec(text)
 const matchPlainAddress = (me, text) =>
-  new RegExp(`^@${addressTarget(me)}(?:(?:[:,]\\s*)|\\s+)`, 'i').exec(text)
+  new RegExp(`^@(${addressTarget(me)})(?:(?:[:,]\\s*)|\\s+)`, 'i').exec(text)
 
 function writeDebug(me, raw) {
   if (process.env.CODEX_BRIDGE_DEBUG !== undefined ||
@@ -603,7 +606,9 @@ function processStopReply(me, other, name, rawText) {
   // A named marker may open any line, so a preamble for the user before it is dropped; the plain marker stays anchored to the start.
   const explicitAddress = matchNamedAddress(me, mine)
   const plainAddress = matchPlainAddress(me, mine)
-  const addressed = explicitAddress ? explicitAddress[1].toLowerCase() === name : name === 'default' && !!plainAddress
+  const targetSide = (explicitAddress?.[1] ?? (name === 'default' ? plainAddress?.[1] : undefined))?.toLowerCase()
+  const wrongPeer = me === 'codex' && targetSide && targetSide !== other
+  const addressed = !wrongPeer && (explicitAddress ? explicitAddress[2].toLowerCase() === name : name === 'default' && !!plainAddress)
   if (addressed) {
     const match = explicitAddress || plainAddress
     mine = mine.slice(match.index + match[0].length).trim()
@@ -618,8 +623,10 @@ function processStopReply(me, other, name, rawText) {
       listening = false
     }
   }
-  if (explicitAddress && !addressed)
-    refuse(me, other, `it is addressed to bridge ${explicitAddress[1]}, this session is on ${name}. Join it with B-${explicitAddress[1]}:`)
+  if (wrongPeer)
+    refuse(me, other, `this bridge is paired with ${NAMES[other]}; use @${other}${name === 'default' ? ':' : ` ${name}:`}`)
+  else if (explicitAddress && !addressed)
+    refuse(me, other, `it is addressed to bridge ${explicitAddress[2]}, this session is on ${name}. Join it with B-${explicitAddress[2]}:`)
   let all = existsSync(CHAT) ? (parse() ?? []) : null
   if (all === null) { if (!addressed || listening) return null; open(); all = [] }
   else if (addressed && done(all) && !listening) { open(); all = [] }
