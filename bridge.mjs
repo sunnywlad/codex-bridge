@@ -717,7 +717,11 @@ async function hook(arg) {
       try { prevSession = id ? JSON.parse(readFileSync(sessionFile('agy', id), 'utf8')) : undefined } catch {}
       const freshPrompt = lastUserStep === null || lastUserStep !== prevSession?.lastUserStep
       const requested = freshPrompt ? namedPrompt(input.lastUserInput) : undefined
-      const name = requested || sessionName('agy', id)
+      if (!requested && !prevSession) {
+        console.log('{}')
+        return
+      }
+      const name = requested || prevSession.name
       setDir(cwd, validName(name) ? name : 'default')
       if (existsSync(CHAT) || requested) trace('hook_received', {
         side: me,
@@ -738,6 +742,10 @@ async function hook(arg) {
     }
     if (eventName === 'Stop') {
       if (input.terminationReason && input.terminationReason !== 'NO_TOOL_CALL') {
+        console.log('{}')
+        return
+      }
+      if (!id || !existsSync(sessionFile('agy', id))) {
         console.log('{}')
         return
       }
