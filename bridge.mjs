@@ -477,6 +477,7 @@ function promptHook(me, other, input) {
 
 // A hook prints at most one JSON object: a pending warning travels with it.
 let warning
+let stopHookActive = false
 function reply(output = {}) {
   console.log(JSON.stringify({ ...(warning && { systemMessage: warning }), ...output }))
   warning = undefined
@@ -490,6 +491,7 @@ const namedAddress = (other, text) => new RegExp(`^@${other}\\s+([a-z][a-z0-9_-]
 async function hook(arg) {
   const raw = readFileSync(0, 'utf8')
   const input = JSON.parse(raw || '{}')
+  stopHookActive = Boolean(input.stop_hook_active)
   const me = side(arg, input)
   const other = me === 'claude' ? 'codex' : 'claude'
   const cwd = (me === 'claude' ? claudeSession(input.session_id)?.cwd : undefined) ?? input.cwd ?? process.cwd()
@@ -573,11 +575,18 @@ async function hook(arg) {
     const match = explicitAddress || plainAddress
     mine = mine.slice(match.index + match[0].length).trim()
   }
-  const listening = tagged(mine, '[WAITING]')
+  let listening = tagged(mine, '[WAITING]')
+  if (addressed && listening) {
+    let stripped = mine
+    while (stripped.startsWith('[WAITING]')) stripped = stripped.slice(9).trim()
+    while (stripped.endsWith('[WAITING]')) stripped = stripped.slice(0, -9).trim()
+    if (stripped) {
+      mine = stripped
+      listening = false
+    }
+  }
   if (explicitAddress && !addressed)
     refuse(me, `it is addressed to bridge ${explicitAddress[1]}, this session is on ${name}. Join it with B-${explicitAddress[1]}:`)
-  else if (addressed && listening && mine.replaceAll('[WAITING]', '').trim())
-    refuse(me, '[WAITING] means listen only; remove it to send the text')
   let all = existsSync(CHAT) ? (parse() ?? []) : null
   if (all === null) { if (!addressed || listening) return; open(); all = [] }
   else if (addressed && done(all) && !listening) { open(); all = [] }
@@ -741,7 +750,7 @@ const [cmd, ...rest] = process.argv.slice(2)
 switch (cmd) {
   case 'hook':
     await hook(rest[0])
-    if (warning) reply()
+    if (warning) reply(stopHookActive ? {} : { decision: 'block', reason: warning })
     break
   case 'channel':
     channel(rest[0])

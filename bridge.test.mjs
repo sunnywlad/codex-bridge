@@ -855,12 +855,35 @@ test('reopening a closed chat keeps a copy of the previous conversation', async 
   assert.doesNotMatch(chat(), /first/)
 })
 
-test('an addressed reply that is not sent says why', async () => {
+test('an addressed reply that is not sent says why and blocks once for the agent', async () => {
   await pairS26()
-  assert.match((await stop('claude', '@codex other: hi', 'claude-s26')).systemMessage, /NOT sent.*bridge other/)
-  assert.match((await stop('claude', '@codex s26: hi [WAITING]', 'claude-s26')).systemMessage, /NOT sent.*WAITING/)
-  assert.match((await stop('claude', '@codex s26: hi', 'claude-stranger')).systemMessage, /NOT sent/)
+  const wrongBridge = await stop('claude', '@codex other: hi', 'claude-s26')
+  assert.equal(wrongBridge.decision, 'block')
+  assert.match(wrongBridge.reason, /NOT sent.*bridge other/)
+  assert.match(wrongBridge.systemMessage, /NOT sent.*bridge other/)
+  const repeated = JSON.parse(await run(['hook', 'claude'], JSON.stringify({
+    hook_event_name: 'Stop',
+    cwd: DIR,
+    session_id: 'claude-s26',
+    stop_hook_active: true,
+    last_assistant_message: '@codex other: hi',
+  })))
+  assert.equal(repeated.decision, undefined)
+  assert.match(repeated.systemMessage, /NOT sent.*bridge other/)
+  const stranger = await stop('claude', '@codex s26: hi', 'claude-stranger')
+  assert.equal(stranger.decision, 'block')
+  assert.match(stranger.reason, /NOT sent/)
   assert.equal(await stop('claude', '@codex s26: [WAITING]', 'claude-s26'), null)
   await prompt('claude', 'B-s26:', 'claude-new')
-  assert.match((await stop('claude', '@codex s26: hi', 'claude-s26')).systemMessage, /no longer the member/)
+  const replaced = await stop('claude', '@codex s26: hi', 'claude-s26')
+  assert.equal(replaced.decision, 'block')
+  assert.match(replaced.reason, /no longer the member/)
+})
+
+test('an addressed reply with [WAITING] strips the marker and sends the text', async () => {
+  await pairS26()
+  assert.equal(await stop('claude', '@codex s26: hi [WAITING]', 'claude-s26'), null)
+  const codexGot = await stop('codex', '[WAITING]', 'codex-s26')
+  assert.match(codexGot.reason, /\[claude\] hi$/m)
+  assert.doesNotMatch(readFileSync(join(BDIR, 's26', 'chat.md'), 'utf8'), /\[WAITING\]/)
 })
