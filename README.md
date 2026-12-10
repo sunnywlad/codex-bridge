@@ -217,6 +217,26 @@ Set aside on purpose, may come back:
 - **At-least-once delivery.** A relay that dies after sending but before deleting `inflight-*` resends the request on restart.
 - **Silent channel switch.** A prompt naming another chat rebinds the session without any refusal, and the old chat keeps its stale `member.json`.
 
+## Local setup and troubleshooting (Wladimir's machine)
+
+**Setup.** Claude hooks in the user-level `~/.claude/settings.json` (never in a local settings file: from `~` they would run twice), Codex hooks in `~/.codex/hooks.json`, channel config in `~/codex-bridge-mcp.json`, all pointing to `~/codex-bridge/bridge.mjs`. Launch Claude with the alias `claude-bridge` (in `~/.zshrc`) for any session Codex must wake; plain `claude` waits in its hook. Launch Codex as plain `codex`. A `B-<name>:` prefix creates `.codex-bridge/` in the current folder.
+
+**Workers outside the bridge.** Create one with `codex exec -m <model> -s workspace-write -C <chat folder> --json "<role>"` (thread id in the stream), feed it with `codex queue --thread <id> --resume --message "..."` (without `--resume`, a thread no TUI holds never runs the message). It reports with `node ~/codex-bridge/bridge.mjs say --bridge <chat> '<name>: <text>'` from the chat folder; each `say` wakes Claude, even on a chat ended by `[DONE]`. Several workers can run in parallel.
+
+**`say` and `tell` run from the chat's folder.** Each chat lives in `<cwd>/.codex-bridge/<chat>/` (`setDir(cwd)`); from another folder they fail with "no open bridge in this folder" or reach another chat. `say` writes to the shared chat, not privately to Claude. Codex's Stop hook showing "Blocked by hook" when it delivers a message is normal.
+
+**Delivery guards.** An addressed reply containing `[WAITING]` alongside text strips `[WAITING]` and forwards the text. An addressed reply that is not forwarded (other bridge name, replaced member) blocks Stop once (`decision: block` + `systemMessage`, unless `stop_hook_active`), traced `forward_refused`. A message already handed to Codex by its Stop hook has its queued wake blocked (`wake_blocked`). An addressed message on a chat ended by `[DONE]` reopens it and empties `chat.md`; the attach notice "<agent> joined bridge <name>." also reopens it.
+
+**Compaction hook.** Codex compaction wipes the current task. `bridge.mjs hook` handles `SessionStart` with `source: "compact"`: for an open named chat it injects, as `additionalContext`, Claude's last message, the order not to replay the handshake, the chat path and the `tell` command. Wired in `~/.codex/hooks.json` (matcher `^compact$`); approve it with `/hooks` in the TUI, its hash is not in `config.toml`. `PreCompact` and `PostCompact` inject nothing. Trace: `compact_context_emitted` in `events.jsonl`.
+
+**Rejoining after `/clear` in Codex.** The new thread's UUID is never shown; rejoin with `codex queue --thread <live UUID> --message "B-<chat>: ..."`. A replacement Codex session must attach with its own identifier, otherwise the return path has no recipient.
+
+**Missing Codex messages.** Check first the `cwd` in `<chat>/../debug-claude.json`: a Claude session resumed outside the chat's folder reads the default channel. Then compare `<chat>/codex.member.json` with the newest `codex-tui` rollout in `~/.codex/sessions/YYYY/MM/DD/` (first line holds `"originator":"codex-tui"`); its last `task_complete` `last_agent_message` is the answer. If the member file names a dead thread, `codex queue` the live UUID and ask Codex to re-attach (`pid: 2` there is a harmless sandbox artefact).
+
+**Scheduled relaunch.** Codex cannot use crontab or the user systemd bus. From Claude's shell: `systemd-run --user --on-calendar='<date>' "$(command -v node)" ~/codex-bridge/bridge.mjs wake --thread <UUID> "..."`, absolute paths required because systemd ignores the nvm PATH. Codex's quota reset time is `rate_limits.primary.resets_at` in its latest rollout; its guard stops it near 90 % of the 5 h window.
+
+**Codex sandbox and sockets.** EPERM on `socket()`, `socketpair()` and Unix bind; EROFS outside its folder and `/tmp`; no network, no Docker socket. Code that wakes an asyncio loop from a thread hangs silently there (e.g. a synchronous MCP tool behind an in-memory client); run such tests outside the sandbox.
+
 ## Earlier design
 
 [v0.1.0](https://github.com/abhishekgahlot2/codex-claude-bridge/releases/tag/v0.1.0) used a blocking Codex MCP tool, a local HTTP server, and a web UI. One-directional in practice.
