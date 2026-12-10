@@ -32,6 +32,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { channelResponse } from './channel-protocol.mjs'
+import { findClaudePane, idleCompactDecision } from './idle-compact.mjs'
 
 const VERSION = '0.2.0'
 const WAIT_MS = Number(process.env.CODEX_BRIDGE_WAIT_MS ?? 570_000) // stay under the 600s hook timeout
@@ -978,6 +979,41 @@ function liveClaudeSession() {
   try { return JSON.parse(readFileSync(join(homedir(), '.claude', 'sessions', `${process.ppid}.json`), 'utf8')).sessionId } catch {}
 }
 
+function idleCompactTick(treated) {
+  const sessionId = liveClaudeSession()
+  if (!sessionId) return
+  let pane = process.env.TMUX_PANE
+  try {
+    if (!pane) pane = findClaudePane(execFileSync('tmux', ['list-panes', '-a', '-F', '#{pane_id} #{pane_pid}'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }), process.ppid)
+  } catch { return }
+  if (!pane) return
+  let entries
+  try {
+    const projects = join(homedir(), '.claude', 'projects')
+    let transcript
+    for (const project of readdirSync(projects)) {
+      const candidate = join(projects, project, `${sessionId}.jsonl`)
+      if (existsSync(candidate)) { transcript = candidate; break }
+    }
+    if (!transcript) return
+    entries = readFileSync(transcript, 'utf8').split('\n').filter(Boolean).map(line => { try { return JSON.parse(line) } catch { return null } }).filter(Boolean)
+  } catch { return }
+  const result = idleCompactDecision(entries, Date.now(), {
+    idleMin: process.env.CODEX_BRIDGE_IDLE_COMPACT_MIN ?? 55,
+    tokens: process.env.CODEX_BRIDGE_IDLE_COMPACT_TOKENS ?? 80_000,
+  }, treated.get(sessionId))
+  if (result.reason === 'below_threshold') {
+    treated.set(sessionId, result.uuid) // trace a small turn once, not every minute
+    trace('idle_compact_skipped', { session_id: sessionId, tokens: result.tokens, idle_minutes: result.idleMinutes })
+  }
+  if (result.action !== 'send') return
+  try {
+    execFileSync('tmux', ['send-keys', '-t', pane, '/compact', 'Enter'], { stdio: 'ignore' })
+    treated.set(sessionId, result.uuid)
+    trace('idle_compact_sent', { session_id: sessionId, tokens: result.tokens, idle_minutes: result.idleMinutes })
+  } catch {}
+}
+
 /** Claude Code channel: a one-way MCP server over stdio that pushes new blocks from the other side into the session. */
 function channel(fixedId) {
   setDir(process.cwd())
@@ -1048,6 +1084,8 @@ function channel(fixedId) {
     } })
   }
   setInterval(tick, 500)
+  const treatedCompactions = new Map()
+  setInterval(() => { selectBridge(); idleCompactTick(treatedCompactions) }, 60_000)
   process.on('exit', () => { for (const marker of owned) try { if (Number(readFileSync(marker, 'utf8')) === process.pid) rmSync(marker) } catch {} })
 }
 

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { channelResponse } from './channel-protocol.mjs'
+import { findClaudePane, idleCompactDecision } from './idle-compact.mjs'
 import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -65,6 +66,31 @@ async function prompt(side, text, session = `${side}-1`, extraEnv = {}) {
 const sessionStart = (source, session = 'codex-beta') => run(['hook', 'codex'], JSON.stringify({
   hook_event_name: 'SessionStart', cwd: DIR, session_id: session, source,
 }))
+
+test('idle compaction decision requires an ended, idle, warm, large turn and tracks its uuid', () => {
+  const now = Date.parse('2026-12-10T12:00:00Z')
+  const entry = (minutes, tokens = 90_000, stopReason = 'end_turn', type = 'assistant', uuid = 'turn-a') => ({
+    type, timestamp: new Date(now - minutes * 60_000).toISOString(), uuid,
+    message: { stop_reason: stopReason, usage: { input_tokens: tokens } },
+  })
+  const decide = (entries, settings = {}, treated = null) => idleCompactDecision(entries, now, settings, treated)
+  assert.equal(decide([entry(56)]).action, 'send')
+  const after = { timestamp: new Date(now - 55.9 * 60_000).toISOString() }
+  assert.equal(decide([entry(56), { ...after, type: 'attachment' }, { ...after, type: 'system', subtype: 'turn_duration' }]).action, 'send')
+  assert.equal(decide([entry(56, 90_000, 'tool_use')]).reason, 'turn_incomplete')
+  assert.equal(decide([entry(56), { type: 'user', timestamp: new Date(now - 55 * 60_000).toISOString() }]).reason, 'turn_incomplete')
+  assert.equal(decide([entry(50)]).reason, 'too_recent')
+  assert.equal(decide([entry(61)]).reason, 'cache_cold')
+  assert.equal(decide([entry(56, 79_999)]).reason, 'below_threshold')
+  assert.equal(decide([entry(56)], { tokens: 0 }).reason, 'disabled')
+  assert.equal(decide([entry(56)], {}, 'turn-a').reason, 'already_treated')
+  assert.equal(decide([entry(56, 90_000, 'end_turn', 'assistant', 'turn-b')], {}, 'turn-a').action, 'send')
+})
+
+test('findClaudePane matches the parent pid in simulated tmux output', () => {
+  assert.equal(findClaudePane('%4 123\n%8 456\n', 456), '%8')
+  assert.equal(findClaudePane('%4 123\n', 456), undefined)
+})
 /** An addressed reply that opens the bridge. Both Stop hooks return; the channel delivers to Claude. */
 const openWith = (side, msg) => stop(side, `@${side === 'codex' ? 'claude' : 'codex'} ${msg}`)
 const wakeEnv = { CODEX_BRIDGE_CODEX_BIN: FAKE_CODEX, CODEX_BRIDGE_WAKE_LOG: WAKE_LOG }
