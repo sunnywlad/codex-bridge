@@ -81,7 +81,7 @@ test('idle compaction decision requires an ended, idle, warm, large turn and tra
   assert.equal(decide([entry(56), { type: 'user', timestamp: new Date(now - 55 * 60_000).toISOString() }]).reason, 'turn_incomplete')
   assert.equal(decide([entry(50)]).reason, 'too_recent')
   assert.equal(decide([entry(61)]).reason, 'cache_cold')
-  assert.equal(decide([entry(56, 99_999)]).reason, 'below_threshold')
+  assert.equal(decide([entry(56, 94_999)]).reason, 'below_threshold')
   assert.equal(decide([entry(56)], { tokens: 0 }).reason, 'disabled')
   assert.equal(decide([entry(56)], {}, 'turn-a').reason, 'already_treated')
   assert.equal(decide([entry(56, 130_000, 'end_turn', 'assistant', 'turn-b')], {}, 'turn-a').action, 'send')

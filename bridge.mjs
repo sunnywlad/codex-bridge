@@ -1000,7 +1000,7 @@ function idleCompactTick(treated) {
   } catch { return }
   const result = idleCompactDecision(entries, Date.now(), {
     idleMin: process.env.CODEX_BRIDGE_IDLE_COMPACT_MIN ?? 55,
-    tokens: process.env.CODEX_BRIDGE_IDLE_COMPACT_TOKENS ?? 100_000,
+    tokens: process.env.CODEX_BRIDGE_IDLE_COMPACT_TOKENS ?? 95_000,
   }, treated.get(sessionId))
   if (result.reason === 'below_threshold') {
     treated.set(sessionId, result.uuid) // trace a small turn once, not every minute
