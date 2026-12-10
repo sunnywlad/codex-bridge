@@ -69,7 +69,7 @@ const sessionStart = (source, session = 'codex-beta') => run(['hook', 'codex'], 
 
 test('idle compaction decision requires an ended, idle, warm, large turn and tracks its uuid', () => {
   const now = Date.parse('2026-12-10T12:00:00Z')
-  const entry = (minutes, tokens = 90_000, stopReason = 'end_turn', type = 'assistant', uuid = 'turn-a') => ({
+  const entry = (minutes, tokens = 130_000, stopReason = 'end_turn', type = 'assistant', uuid = 'turn-a') => ({
     type, timestamp: new Date(now - minutes * 60_000).toISOString(), uuid,
     message: { stop_reason: stopReason, usage: { input_tokens: tokens } },
   })
@@ -77,14 +77,14 @@ test('idle compaction decision requires an ended, idle, warm, large turn and tra
   assert.equal(decide([entry(56)]).action, 'send')
   const after = { timestamp: new Date(now - 55.9 * 60_000).toISOString() }
   assert.equal(decide([entry(56), { ...after, type: 'attachment' }, { ...after, type: 'system', subtype: 'turn_duration' }]).action, 'send')
-  assert.equal(decide([entry(56, 90_000, 'tool_use')]).reason, 'turn_incomplete')
+  assert.equal(decide([entry(56, 130_000, 'tool_use')]).reason, 'turn_incomplete')
   assert.equal(decide([entry(56), { type: 'user', timestamp: new Date(now - 55 * 60_000).toISOString() }]).reason, 'turn_incomplete')
   assert.equal(decide([entry(50)]).reason, 'too_recent')
   assert.equal(decide([entry(61)]).reason, 'cache_cold')
-  assert.equal(decide([entry(56, 79_999)]).reason, 'below_threshold')
+  assert.equal(decide([entry(56, 119_999)]).reason, 'below_threshold')
   assert.equal(decide([entry(56)], { tokens: 0 }).reason, 'disabled')
   assert.equal(decide([entry(56)], {}, 'turn-a').reason, 'already_treated')
-  assert.equal(decide([entry(56, 90_000, 'end_turn', 'assistant', 'turn-b')], {}, 'turn-a').action, 'send')
+  assert.equal(decide([entry(56, 130_000, 'end_turn', 'assistant', 'turn-b')], {}, 'turn-a').action, 'send')
 })
 
 test('findClaudePane matches the parent pid in simulated tmux output', () => {
