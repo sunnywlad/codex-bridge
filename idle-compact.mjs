@@ -1,7 +1,7 @@
 /** Decide whether the latest useful Claude transcript entry is ready for idle compaction. */
 export function idleCompactDecision(entries, now, settings = {}, treatedUuid = null) {
   const idleMin = Number(settings.idleMin ?? 55)
-  const threshold = Number(settings.tokens ?? 120_000)
+  const threshold = Number(settings.tokens ?? 100_000)
   if (threshold === 0) return { action: 'skip', reason: 'disabled' }
   // Claude writes system and attachment entries after an ended turn; only user and assistant entries mark the turn state.
   const latest = [...entries].reverse().find(entry => entry?.timestamp && (entry.type === 'user' || entry.type === 'assistant'))
