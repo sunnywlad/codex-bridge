@@ -705,6 +705,11 @@ function processStopReply(me, other, name, rawText) {
   const unread = () => unreadFor(all, state.seen, me)
   if (done(all) && !unread().length) return null // conversation over: later chatter is not logged
   const forwarding = addressed || listening
+  // A weak Codex model sometimes answers the peer's task without the marker: the reply would stay local and both sides would idle.
+  if (me === 'codex' && !forwarding && !explicitAddress && mine && !unread().length && all.at(-1)?.from === other) {
+    const marker = `@${other}${name === 'default' ? ':' : ` ${name}:`}`
+    refuse(me, other, `it has no ${marker} marker while ${NAMES[other].split(' ')[0]}'s last message is unanswered. If this reply is for ${NAMES[other].split(' ')[0]}, send it again starting with ${marker}; if it is for the user, simply stop again`)
+  }
   if (!forwarding && !unread().length) return null
   if (mine && forwarding && !listening) {
     append(me, mine)

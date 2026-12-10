@@ -907,6 +907,19 @@ test('an addressed reply that is not sent says why and blocks once for the agent
   assert.match(replaced.reason, /no longer the member/)
 })
 
+test('a Codex reply without marker to an unanswered peer message blocks once', async () => {
+  await pairS26()
+  await stop('claude', '@codex s26: task', 'claude-s26')
+  await stop('codex', 'reading', 'codex-s26') // hands the task over
+  const forgotten = await stop('codex', 'fait, voir RETOUR.md', 'codex-s26')
+  assert.equal(forgotten.decision, 'block')
+  assert.match(forgotten.reason, /NOT sent to Claude: it has no @claude s26: marker/)
+  const again = await stop('codex', 'fait, voir RETOUR.md', 'codex-s26', { stop_hook_active: true })
+  assert.equal(again.decision, undefined)
+  await stop('codex', '@claude s26: fait, voir RETOUR.md', 'codex-s26')
+  assert.equal(await stop('codex', 'for the user', 'codex-s26'), null) // peer answered: no reminder
+})
+
 test('an addressed reply with [WAITING] strips the marker and sends the text', async () => {
   await pairS26()
   assert.equal(await stop('claude', '@codex s26: hi [WAITING]', 'claude-s26'), null)
